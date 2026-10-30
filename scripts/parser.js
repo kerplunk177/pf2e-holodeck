@@ -734,6 +734,17 @@ window.CombatParser = {
                         let displayAction = actualTargetMinion ? `[Hit: ${actualTargetMinion}] ${cleanAction}` : cleanAction;
 
                         if (app.valueTotal > 0 && !app.isHealing) {
+                            const isStrikeDmg = actionNameResolved.toLowerCase().includes("strike") || 
+                                                originDoc?.type === "weapon" || 
+                                                originDoc?.type === "melee";
+                            if (isStrikeDmg) {
+                                const dodged = tStats.incomingAttacksDodged || 0;
+                                const loggedTotal = tStats.incomingAttacks || 0;
+                                if (loggedTotal <= dodged) {
+                                    tStats.incomingAttacks = loggedTotal + 1;
+                                }
+                            }
+
                             let typeFound = false;
                             if (message.rolls && !isAoESummary) {
                                 message.rolls.forEach(r => {
@@ -936,8 +947,10 @@ window.CombatParser = {
 
                 if (isSave) {
                     stats.incomingSaves = (stats.incomingSaves || 0) + 1;
-                    if (isSucc || isCrit) {
-                        stats.incomingSavesResisted = (stats.incomingSavesResisted || 0) + 1;
+                    if (isCrit) {
+                        stats.incomingSavesResisted = (stats.incomingSavesResisted || 0) + 1.0;
+                    } else if (isSucc) {
+                        stats.incomingSavesResisted = (stats.incomingSavesResisted || 0) + 0.5;
                     }
                 }
 
@@ -2471,16 +2484,28 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 let dPct = a.incomingAttacks > 0 ? Math.round(((a.incomingAttacksDodged || 0) / a.incomingAttacks) * 100) : 0;
                 let sPct = a.incomingSaves > 0 ? Math.round(((a.incomingSavesResisted || 0) / a.incomingSaves) * 100) : 0;
 
-                if (a.incomingAttacks >= 2 && dPct > synergy.dodgeKing.pct) {
-                    synergy.dodgeKing = { name: a.name, pct: dPct, dodged: a.incomingAttacksDodged || 0, total: a.incomingAttacks };
-                } else if (a.incomingAttacks > 0 && synergy.dodgeKing.total === 0 && dPct >= synergy.dodgeKing.pct) {
-                    synergy.dodgeKing = { name: a.name, pct: dPct, dodged: a.incomingAttacksDodged || 0, total: a.incomingAttacks };
+                if (dPct > 0) {
+                    const currentTotal = synergy.dodgeKing.total || 0;
+                    const isQualified = a.incomingAttacks >= 2;
+                    const currentIsQualified = currentTotal >= 2;
+
+                    if ((isQualified && !currentIsQualified) ||
+                        (isQualified === currentIsQualified && dPct > synergy.dodgeKing.pct) ||
+                        (isQualified === currentIsQualified && dPct === synergy.dodgeKing.pct && a.incomingAttacks > currentTotal)) {
+                        synergy.dodgeKing = { name: a.name, pct: dPct, dodged: a.incomingAttacksDodged || 0, total: a.incomingAttacks };
+                    }
                 }
 
-                if (a.incomingSaves >= 2 && sPct > synergy.saveKing.pct) {
-                    synergy.saveKing = { name: a.name, pct: sPct, resisted: a.incomingSavesResisted || 0, total: a.incomingSaves };
-                } else if (a.incomingSaves > 0 && synergy.saveKing.total === 0 && sPct >= synergy.saveKing.pct) {
-                    synergy.saveKing = { name: a.name, pct: sPct, resisted: a.incomingSavesResisted || 0, total: a.incomingSaves };
+                if (sPct > 0) {
+                    const currentTotal = synergy.saveKing.total || 0;
+                    const isQualified = a.incomingSaves >= 2;
+                    const currentIsQualified = currentTotal >= 2;
+
+                    if ((isQualified && !currentIsQualified) ||
+                        (isQualified === currentIsQualified && sPct > synergy.saveKing.pct) ||
+                        (isQualified === currentIsQualified && sPct === synergy.saveKing.pct && a.incomingSaves > currentTotal)) {
+                        synergy.saveKing = { name: a.name, pct: sPct, resisted: a.incomingSavesResisted || 0, total: a.incomingSaves };
+                    }
                 }
             }
 
