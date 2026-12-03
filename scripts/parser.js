@@ -1,4 +1,5 @@
-// --- V14 STRICT DATA MODELS ---
+import "./forensics-db.js";
+
 class CombatLedgerData extends foundry.abstract.DataModel {
     static defineSchema() {
         const fields = foundry.data.fields;
@@ -19,6 +20,7 @@ window.CombatLedgerData = CombatLedgerData;
 window.CombatParser = {
     ledger: { actors: {}, masterLog: [], totalDamage: 0, startTime: null, maxRounds: 1, currentTurnStart: null, currentCombatant: null, currentTurnRound: null },
     explorationLedger: { actors: {}, masterLog: [], totalDamage: 0, startTime: null, maxRounds: 1 },
+    _recentHpDeltas: new Map(),
 
     getCanonicalName: function(actorDoc, alias) {
         if (!actorDoc) return alias || "Unknown";
@@ -128,24 +130,20 @@ window.CombatParser = {
         if (!game.user.isGM || Object.keys(this.ledger.actors).length === 0) return;
         const isHolodeck = canvas.scene?.getFlag('pf2e-holodeck', 'active');
         const targetDbName = isHolodeck ? 'holodeckHistory' : 'combatHistory';
-        const history = game.settings.get('pf2e-holodeck', targetDbName) || {};
         const now = new Date();
         const encounterName = `${isHolodeck ? "[SIM] " : ""}${canvas.scene?.name || "Unknown Zone"} (${now.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} - ${now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })})`;
         
-        history[encounterName] = foundry.utils.deepClone(this.ledger);
-        await game.settings.set('pf2e-holodeck', targetDbName, history);
+        await window.ForensicsDB.saveEncounter(targetDbName, encounterName, this.ledger);
         if (game.user.isGM) await game.settings.set('pf2e-holodeck', 'activeTactical', {});
         this.resetLedger();
     },
 
     saveExplorationArchive: async function() {
         if (!game.user.isGM || Object.keys(this.explorationLedger.actors).length === 0) return;
-        const history = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
         const now = new Date();
         const encounterName = `[EXPLORE] ${canvas.scene?.name || "Unknown Zone"} (${now.toLocaleDateString(undefined, { month: 'short', day: 'numeric' })} - ${now.toLocaleTimeString(undefined, { hour: '2-digit', minute: '2-digit' })})`;
         
-        history[encounterName] = foundry.utils.deepClone(this.explorationLedger);
-        await game.settings.set('pf2e-holodeck', 'explorationHistory', history);
+        await window.ForensicsDB.saveEncounter('explorationHistory', encounterName, this.explorationLedger);
         this.resetExplorationLedger();
     },
 
@@ -161,12 +159,13 @@ window.CombatParser = {
             console.log("Combat Forensics | Restored mid-session combat from backup.");
         }
     },
+
     scrapePrehistoricData: async function() {
         console.log("PF2e Holodeck | Excavating prehistoric chat logs...");
         
-        const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-        const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
-        const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
+        const hDb = await window.ForensicsDB.getDb('combatHistory');
+        const eDb = await window.ForensicsDB.getDb('explorationHistory');
+        const sDb = await window.ForensicsDB.getDb('holodeckHistory');
         
         let oldestTime = Date.now();
         const allLedgers = [...Object.values(hDb), ...Object.values(eDb), ...Object.values(sDb)];
@@ -196,12 +195,7 @@ window.CombatParser = {
         }
 
         const encName = "[ARCHIVED] Prehistoric Data";
-        let newDb = Object.assign({}, hDb);
-        newDb[encName] = JSON.parse(JSON.stringify(this.ledger));
-        
-        let doc = game.settings.storage.get("world").find(s => s.key === 'pf2e-holodeck.combatHistory');
-        if (doc) await doc.update({ value: newDb }, { diff: false });
-        else await game.settings.set('pf2e-holodeck', 'combatHistory', newDb);
+        await window.ForensicsDB.saveEncounter('combatHistory', encName, this.ledger);
 
         this.ledger = liveBackup;
         ui.notifications.info("PF2e Holodeck | Prehistoric data successfully excavated and saved.");
@@ -241,9 +235,11 @@ window.CombatParser = {
                             if (sourceStats) {
                                 if (lEntry.type === "Damage") {
                                     sourceStats.damageDealt = Math.max(0, sourceStats.damageDealt - (lEntry.damageVal || 0));
+                                    sourceStats.overkill = Math.max(0, (sourceStats.overkill || 0) - (lEntry.overkillVal || 0));
                                     if (lEntry.result && lEntry.result.includes("💀")) sourceStats.kills = Math.max(0, sourceStats.kills - 1);
                                 } else if (lEntry.type === "Heal") {
                                     sourceStats.healingDealt = Math.max(0, sourceStats.healingDealt - (lEntry.healVal || 0));
+                                    sourceStats.overheal = Math.max(0, (sourceStats.overheal || 0) - (lEntry.overhealVal || 0));
                                 }
                                 
                                 if (lEntry.detail) {
@@ -768,13 +764,33 @@ window.CombatParser = {
                         }
                     }
 
+                    // Check preUpdateActor HP snapshot for exact Overkill / Overheal
+                    let overkillVal = 0;
+                    let overhealVal = 0;
+                    if (tDoc && !skipBackup) {
+                        const hpSnap = this._recentHpDeltas.get(tDoc.uuid) || this._recentHpDeltas.get(tDoc.id);
+                        if (hpSnap && (Date.now() - hpSnap.ts) < 4000) {
+                            if (app.isHealing && app.valueTotal > 0 && hpSnap.newHp >= hpSnap.maxHp && app.valueTotal > hpSnap.actualGain) {
+                                overhealVal = app.valueTotal - hpSnap.actualGain;
+                            } else if (!app.isHealing && app.valueTotal > 0 && hpSnap.newHp <= 0 && app.valueTotal > hpSnap.actualLoss) {
+                                overkillVal = app.valueTotal - hpSnap.actualLoss;
+                            }
+                            this._recentHpDeltas.delete(tDoc.uuid);
+                            this._recentHpDeltas.delete(tDoc.id);
+                        }
+                    }
+
                     if (app.isHealing) {
                         aStats.healingDealt += app.valueTotal;
-                        const logEntry = { id: foundry.utils.randomID(), round: currentRound, source: attackerName, target: tName, type: "Heal", name: actionNameResolved, result: `${app.valueTotal} HEALED`, detail: `Actual HP restored via healing.`, damageVal: 0, healVal: app.valueTotal, minion: inheritedMinion };
+                        aStats.overheal = (aStats.overheal || 0) + overhealVal;
+                        let healRes = `${app.valueTotal} HEALED`;
+                        if (overhealVal > 0) healRes += ` <span style="color:#88cc88;">(${overhealVal} OVH)</span>`;
+                        const logEntry = { id: foundry.utils.randomID(), round: currentRound, source: attackerName, target: tName, type: "Heal", name: actionNameResolved, result: healRes, detail: overhealVal > 0 ? `Restored ${app.valueTotal - overhealVal} effective HP (${overhealVal} overheal).` : `Actual HP restored via healing.`, damageVal: 0, healVal: app.valueTotal, overkillVal: 0, overhealVal, minion: inheritedMinion };
                         aStats.history.push(logEntry);
                         activeLedger.masterLog.push(logEntry);
                     } else {
                         aStats.damageDealt += app.valueTotal;
+                        aStats.overkill = (aStats.overkill || 0) + overkillVal;
                         if (app.isKill) aStats.kills++;
                         activeLedger.totalDamage += app.valueTotal;
                         if (actionNameResolved.toLowerCase().includes("hunted shot") || lowerFull.includes("hunted shot")) {
@@ -789,9 +805,10 @@ window.CombatParser = {
                         
                         let resultText = app.valueTotal === 0 ? `FULLY MITIGATED` : `${app.valueTotal} DMG APPLIED`;
                         if (app.isKill) resultText += " 💀";
+                        if (overkillVal > 0) resultText += ` <span style="color:#ff8844;">(${overkillVal} OVK)</span>`;
                         if (app.mitigatedTotal > 0) resultText += ` <span style="color:#aaa;">(${app.mitigatedTotal} BLKD)</span>`;
                         
-                        const logEntry = { id: foundry.utils.randomID(), round: currentRound, source: attackerName, target: tName, type: app.valueTotal === 0 ? "Mitigation" : "Damage", name: actionNameResolved, result: resultText, detail: `Actual HP removed after saves, weaknesses, and resistances.`, damageVal: app.valueTotal, healVal: 0, minion: inheritedMinion };
+                        const logEntry = { id: foundry.utils.randomID(), round: currentRound, source: attackerName, target: tName, type: app.valueTotal === 0 ? "Mitigation" : "Damage", name: actionNameResolved, result: resultText, detail: overkillVal > 0 ? `Dealt ${app.valueTotal - overkillVal} effective HP damage (${overkillVal} overkill).` : `Actual HP removed after saves, weaknesses, and resistances.`, damageVal: app.valueTotal, healVal: 0, overkillVal, overhealVal: 0, minion: inheritedMinion };
                         aStats.history.push(logEntry);
                         activeLedger.masterLog.push(logEntry);
                     }
@@ -1012,6 +1029,15 @@ window.CombatParser = {
                     }
                 }
 
+                let modFlips = [];
+                if ((isAttack || isSave) && window.ForensicsAnalytics) {
+                    modFlips = window.ForensicsAnalytics.evaluateModifierFlips(context, systemFlags, d20Val, totalVal);
+                    if (modFlips.length > 0) {
+                        const flipLines = modFlips.map(f => `<span style="color:#44ddff; font-weight:bold;">⚡ ${f.label} (${f.modifier > 0 ? "+" : ""}${f.modifier}): ${f.fromDeg} -> ${f.toDeg}</span>`);
+                        extraDetails.push(...flipLines);
+                    }
+                }
+
                 let detailHtml = `<b>Total:</b> ${totalVal} (d20: ${d20Val} + ${modVal})`;
                 if (extraDetails.length > 0) {
                     detailHtml += `<br><div style="margin-top:6px; padding-top:6px; border-top:1px dashed #444; font-size:0.85em; line-height:1.4;">${extraDetails.join('<br>')}</div>`;
@@ -1020,7 +1046,7 @@ window.CombatParser = {
                 const logEntry = {
                     id: foundry.utils.randomID(), round: currentRound, source: actorName, target: targetName,
                     type: rollType, name: actionName, result: resultText,
-                    detail: detailHtml, damageVal: 0, healVal: 0, tags: robustTags, minion: minionName
+                    detail: detailHtml, damageVal: 0, healVal: 0, tags: robustTags, modFlips, minion: minionName
                 };
                 stats.history.push(logEntry);
                 activeLedger.masterLog.push(logEntry);
@@ -1044,11 +1070,34 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 this.viewMode = target.dataset.mode;
                 this.render({ force: true });
             },
+            broadcastReport: async function() {
+                if (!game.user.isGM) return ui.notifications.warn("Only the GM can broadcast After-Action Reports.");
+                const ctx = await this._prepareContext({});
+                if (!ctx.hasData) return ui.notifications.warn("Combat Forensics | No data in this encounter to broadcast.");
+                const labelMap = {
+                    current: "Live Combat",
+                    exploration: "Live Exploration",
+                    meta: "Campaign Combat Meta-Metrics",
+                    "meta-explore": "Campaign Exploration Meta-Metrics",
+                    "meta-sim": "Simulation Meta-Metrics"
+                };
+                const encLabel = labelMap[this.selectedEncounter] || this.selectedEncounter;
+                const html = window.ForensicsAnalytics.buildAfterActionReport(encLabel, ctx);
+                await ChatMessage.create({
+                    content: html,
+                    speaker: { alias: "Combat Forensics" }
+                });
+                ui.notifications.info("Combat Forensics | After-Action Report posted to chat.");
+            },
             clearHistory: async function() {
                 if (game.user.isGM) {
-                    await game.settings.set('pf2e-holodeck', 'combatHistory', {});
-                    await game.settings.set('pf2e-holodeck', 'holodeckHistory', {});
-                    await game.settings.set('pf2e-holodeck', 'explorationHistory', {});
+                    const confirm = await foundry.applications.api.DialogV2.confirm({
+                        window: { title: "Purge All Forensics Archives" },
+                        content: `<p>Permanently wipe all saved combat, exploration, and simulation archives?</p>`,
+                        rejectClose: false
+                    });
+                    if (!confirm) return;
+                    await window.ForensicsDB.clearAll();
                     this.selectedEncounter = "exploration";
                     this.expandedLogs = {};
                     this.expandedActors = {};
@@ -1067,23 +1116,15 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 let encName = this.selectedEncounter;
 
                 if (!targetLedger) {
-                    const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-                    const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
-                    const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
-                    if (hDb[encName]) { targetLedger = hDb[encName]; dbName = 'combatHistory'; }
-                    else if (eDb[encName]) { targetLedger = eDb[encName]; dbName = 'explorationHistory'; }
-                    else if (sDb[encName]) { targetLedger = sDb[encName]; dbName = 'holodeckHistory'; }
+                    const found = await window.ForensicsDB.findEncounter(encName);
+                    targetLedger = found.ledger;
+                    dbName = found.dbName;
                 }
 
                 if (targetLedger && targetLedger.actors[actorName]) {
                     targetLedger.actors[actorName].isAlly = !targetLedger.actors[actorName].isAlly;
                     if (dbName) {
-                        let db = game.settings.get('pf2e-holodeck', dbName) || {};
-                        db[encName] = targetLedger;
-                        
-                        let doc = game.settings.storage.get("world").find(s => s.key === `pf2e-holodeck.${dbName}`);
-                        if (doc) await doc.update({ value: db }, { diff: false });
-                        else await game.settings.set('pf2e-holodeck', dbName, db);
+                        await window.ForensicsDB.saveEncounter(dbName, encName, targetLedger);
                     }
                     this.expandedActors[actorName] = true;
                     this.render({ force: true });
@@ -1107,12 +1148,9 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 let dbName = null;
 
                 if (!targetLedger) {
-                    const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-                    const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
-                    const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
-                    if (hDb[encName]) { targetLedger = hDb[encName]; dbName = 'combatHistory'; }
-                    else if (eDb[encName]) { targetLedger = eDb[encName]; dbName = 'explorationHistory'; }
-                    else if (sDb[encName]) { targetLedger = sDb[encName]; dbName = 'holodeckHistory'; }
+                    const found = await window.ForensicsDB.findEncounter(encName);
+                    targetLedger = found.ledger;
+                    dbName = found.dbName;
                 }
 
                 if (!targetLedger) return ui.notifications.error("Combat Forensics | Could not locate ledger data.");
@@ -1240,19 +1278,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 }
 
                 const flatLedger = JSON.parse(JSON.stringify(targetLedger));
-                const saveFast = async (db, data) => {
-                    let doc = game.settings.storage.get("world").find(s => s.key === `pf2e-holodeck.${db}`);
-                    if (doc) await doc.update({ value: data }, { diff: false });
-                    else await game.settings.set('pf2e-holodeck', db, data);
-                };
-
                 if (dbName) {
-                    let fullDb = game.settings.get('pf2e-holodeck', dbName) || {};
-                    fullDb[encName] = flatLedger;
-                    await saveFast(dbName, fullDb);
+                    await window.ForensicsDB.saveEncounter(dbName, encName, flatLedger);
                 } else if (encName === "current") {
                     window.CombatParser.ledger = flatLedger;
-                    await saveFast('activeTactical', flatLedger);
+                    await game.settings.set('pf2e-holodeck', 'activeTactical', flatLedger);
                 } else if (encName === "exploration") {
                     window.CombatParser.explorationLedger = flatLedger;
                 }
@@ -1271,12 +1301,9 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 let encName = this.selectedEncounter;
 
                 if (!targetLedger) {
-                    const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-                    const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
-                    const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
-                    if (hDb[encName]) { targetLedger = hDb[encName]; dbName = 'combatHistory'; }
-                    else if (eDb[encName]) { targetLedger = eDb[encName]; dbName = 'explorationHistory'; }
-                    else if (sDb[encName]) { targetLedger = sDb[encName]; dbName = 'holodeckHistory'; }
+                    const found = await window.ForensicsDB.findEncounter(encName);
+                    targetLedger = found.ledger;
+                    dbName = found.dbName;
                 }
 
                 if (!targetLedger) return;
@@ -1298,9 +1325,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 if (sourceStats) {
                     if (lEntry.type === "Damage" || lEntry.type === "Mitigation") {
                         sourceStats.damageDealt = Math.max(0, sourceStats.damageDealt - (lEntry.damageVal || 0));
+                        sourceStats.overkill = Math.max(0, (sourceStats.overkill || 0) - (lEntry.overkillVal || 0));
                         if (lEntry.result && lEntry.result.includes("💀")) sourceStats.kills = Math.max(0, sourceStats.kills - 1);
                     } else if (lEntry.type === "Heal") {
                         sourceStats.healingDealt = Math.max(0, sourceStats.healingDealt - (lEntry.healVal || 0));
+                        sourceStats.overheal = Math.max(0, (sourceStats.overheal || 0) - (lEntry.overhealVal || 0));
                     } else if (lEntry.type === "Roll") {
                         let poolMatch = lEntry.result ? lEntry.result.match(/Dice Pool:\s*(\d+)/) : null;
                         if (poolMatch) sourceStats.actualDamageRoll = Math.max(0, sourceStats.actualDamageRoll - parseInt(poolMatch[1]));
@@ -1351,19 +1380,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 targetLedger.masterLog.splice(logIndex, 1);
 
                 const flatLedger = JSON.parse(JSON.stringify(targetLedger));
-                const saveFast = async (db, data) => {
-                    let doc = game.settings.storage.get("world").find(s => s.key === `pf2e-holodeck.${db}`);
-                    if (doc) await doc.update({ value: data }, { diff: false });
-                    else await game.settings.set('pf2e-holodeck', db, data);
-                };
-
                 if (dbName) {
-                    let fullDb = game.settings.get('pf2e-holodeck', dbName) || {};
-                    fullDb[encName] = flatLedger;
-                    await saveFast(dbName, fullDb);
+                    await window.ForensicsDB.saveEncounter(dbName, encName, flatLedger);
                 } else if (encName === "current") {
                     window.CombatParser.ledger = flatLedger;
-                    await saveFast('activeTactical', flatLedger);
+                    await game.settings.set('pf2e-holodeck', 'activeTactical', flatLedger);
                 } else if (encName === "exploration") {
                     window.CombatParser.explorationLedger = flatLedger;
                 }
@@ -1402,25 +1423,9 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
 
                 if (!confirm) return;
 
-                const saveFast = async (db, data) => {
-                    let doc = game.settings.storage.get("world").find(s => s.key === `pf2e-holodeck.${db}`);
-                    if (doc) await doc.update({ value: data }, { diff: false });
-                    else await game.settings.set('pf2e-holodeck', db, data);
-                };
-
-                const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-                const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
-                const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
-
-                if (hDb[encName]) {
-                    delete hDb[encName];
-                    await saveFast('combatHistory', hDb);
-                } else if (eDb[encName]) {
-                    delete eDb[encName];
-                    await saveFast('explorationHistory', eDb);
-                } else if (sDb[encName]) {
-                    delete sDb[encName];
-                    await saveFast('holodeckHistory', sDb);
+                const found = await window.ForensicsDB.findEncounter(encName);
+                if (found.dbName) {
+                    await window.ForensicsDB.deleteEncounter(found.dbName, encName);
                 }
 
                 this.selectedEncounter = "exploration";
@@ -1449,12 +1454,9 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 let encName = this.selectedEncounter;
             
                 if (!targetLedger) {
-                    const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-                    const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
-                    const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
-                    if (hDb[encName]) { targetLedger = hDb[encName]; dbName = 'combatHistory'; }
-                    else if (eDb[encName]) { targetLedger = eDb[encName]; dbName = 'explorationHistory'; }
-                    else if (sDb[encName]) { targetLedger = sDb[encName]; dbName = 'holodeckHistory'; }
+                    const found = await window.ForensicsDB.findEncounter(encName);
+                    targetLedger = found.ledger;
+                    dbName = found.dbName;
                 }
             
                 if (!targetLedger) return;
@@ -1775,19 +1777,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                                 });
             
                                 const flatLedger = JSON.parse(JSON.stringify(targetLedger));
-                                const saveFast = async (db, data) => {
-                                    let doc = game.settings.storage.get("world").find(s => s.key === `pf2e-holodeck.${db}`);
-                                    if (doc) await doc.update({ value: data }, { diff: false });
-                                    else await game.settings.set('pf2e-holodeck', db, data);
-                                };
-
                                 if (dbName) {
-                                    let fullDb = game.settings.get('pf2e-holodeck', dbName) || {};
-                                    fullDb[encName] = flatLedger;
-                                    await saveFast(dbName, fullDb);
+                                    await window.ForensicsDB.saveEncounter(dbName, encName, flatLedger);
                                 } else if (encName === "current") {
                                     window.CombatParser.ledger = flatLedger;
-                                    await saveFast('activeTactical', flatLedger);
+                                    await game.settings.set('pf2e-holodeck', 'activeTactical', flatLedger);
                                 } else if (encName === "exploration") {
                                     window.CombatParser.explorationLedger = flatLedger;
                                 }
@@ -1858,9 +1852,9 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             },
             exportData: async function() {
                 if (!game.user.isGM) return ui.notifications.warn("Only the GM can archive to journals.");
-                const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-                const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
-                const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
+                const hDb = await window.ForensicsDB.getDb('combatHistory');
+                const sDb = await window.ForensicsDB.getDb('holodeckHistory');
+                const eDb = await window.ForensicsDB.getDb('explorationHistory');
                 
                 if (Object.keys(hDb).length === 0 && Object.keys(sDb).length === 0 && Object.keys(eDb).length === 0) return ui.notifications.warn("No data to archive.");
 
@@ -1905,9 +1899,9 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             },
             downloadJSON: async function() {
                 if (!game.user.isGM) return ui.notifications.warn("Only the GM can download raw JSON databases.");
-                const hDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-                const sDb = game.settings.get('pf2e-holodeck', 'holodeckHistory') || {};
-                const eDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
+                const hDb = await window.ForensicsDB.getDb('combatHistory');
+                const sDb = await window.ForensicsDB.getDb('holodeckHistory');
+                const eDb = await window.ForensicsDB.getDb('explorationHistory');
                 
                 if (Object.keys(hDb).length === 0 && Object.keys(sDb).length === 0 && Object.keys(eDb).length === 0) return ui.notifications.warn("No data to export.");
 
@@ -1961,11 +1955,19 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                             <input type="file" id="json-upload-input" accept=".json" style="display: none;">
                         </div>
                         <hr style="border: 0; border-top: 1px dashed #444; margin: 15px 0;">
-                        <div class="form-group">
+                        <div class="form-group" style="margin-bottom: 10px;">
                             <label style="font-weight: bold; color: #ffaa00; display:block; margin-bottom:4px;">Excavate Prehistoric Data:</label>
                             <p style="font-size: 0.8em; color: #aaa; margin-top: 0; margin-bottom: 6px;">Scan the Foundry chat log for combat data generated before this module was installed.</p>
                             <button type="button" id="btn-excavate-history" style="width: 100%; background: #332211; border: 1px solid #ffaa00; color: #fff; padding: 8px; cursor: pointer;">
                                 <i class="fas fa-hammer"></i> Scrape Prehistoric Data
+                            </button>
+                        </div>
+                        <hr style="border: 0; border-top: 1px dashed #444; margin: 15px 0;">
+                        <div class="form-group">
+                            <label style="font-weight: bold; color: #44ffaa; display:block; margin-bottom:4px;">Storage Maintenance:</label>
+                            <p style="font-size: 0.8em; color: #aaa; margin-top: 0; margin-bottom: 6px;">Strip verbose HTML markup from archived logs while preserving all stats and MAP history.</p>
+                            <button type="button" id="btn-compact-archives" style="width: 100%; background: #113322; border: 1px solid #44ffaa; color: #fff; padding: 8px; cursor: pointer;">
+                                <i class="fas fa-compress-arrows-alt"></i> Compact Old Archives
                             </button>
                         </div>
                     </div>
@@ -1976,14 +1978,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                         return ui.notifications.error("Combat Forensics | Invalid archive data format.");
                     }
 
-                    const safeMergeDb = async (settingName, newData) => {
+                    const safeMergeDb = async (dbName, newData) => {
                         if (!newData || Object.keys(newData).length === 0) return;
-                        let current = game.settings.get('pf2e-holodeck', settingName) || {};
-                        let updated = { ...current };
                         for (const [key, value] of Object.entries(newData)) {
-                            updated[key] = value;
+                            await window.ForensicsDB.saveEncounter(dbName, key, value);
                         }
-                        await game.settings.set('pf2e-holodeck', settingName, updated);
                     };
 
                     await safeMergeDb('combatHistory', data.combatHistory || data.combat);
@@ -2061,6 +2060,16 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                         }
                     });
                 }
+
+                const btnCompact = html.querySelector('#btn-compact-archives');
+                if (btnCompact) {
+                    btnCompact.addEventListener('click', async (e) => {
+                        e.preventDefault();
+                        dialog.close();
+                        await window.ForensicsDB.compactArchives();
+                        this.render({ force: true });
+                    });
+                }
             }
         }
     };
@@ -2112,13 +2121,27 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
         const canAudit = game.user.role >= (game.settings.get('pf2e-holodeck', 'auditPermission') || 4);
         const showAdvanced = !(game.settings.get('pf2e-holodeck', 'simplifiedMetrics') || false);
 
-        const historyDb = game.settings.get('pf2e-holodeck', 'combatHistory') || {};
-        const exploreDb = game.settings.get('pf2e-holodeck', 'explorationHistory') || {};
-        const simDb = isGM ? (game.settings.get('pf2e-holodeck', 'holodeckHistory') || {}) : {};
+        const historyDb = await window.ForensicsDB.getDb('combatHistory');
+        const exploreDb = await window.ForensicsDB.getDb('explorationHistory');
+        const simDb = isGM ? await window.ForensicsDB.getDb('holodeckHistory') : {};
         
         const historyKeys = Object.keys(historyDb).reverse(); 
         const exploreKeys = Object.keys(exploreDb).reverse(); 
-        const simKeys = Object.keys(simDb).reverse(); 
+        const simKeys = Object.keys(simDb).reverse();
+
+        // Build Holodeck A/B Comparison data only when Compare tab is active
+        const compareOptions = [
+            ...simKeys.map(k => ({ value: k, label: k, group: "Simulations" })),
+            ...historyKeys.map(k => ({ value: k, label: k, group: "Combat Encounters" }))
+        ];
+        if (!this.compareA && compareOptions.length > 0) this.compareA = compareOptions[0].value;
+        if (!this.compareB && compareOptions.length > 1) this.compareB = compareOptions[1].value;
+        let comparison = { hasBoth: false, nameA: this.compareA, nameB: this.compareB, rows: [], actorDiffs: [] };
+        if (this.viewMode === "compare" && this.compareA && this.compareB && window.ForensicsAnalytics) {
+            const ledA = simDb[this.compareA] || historyDb[this.compareA] || exploreDb[this.compareA];
+            const ledB = simDb[this.compareB] || historyDb[this.compareB] || exploreDb[this.compareB];
+            comparison = window.ForensicsAnalytics.buildComparison(this.compareA, ledA, this.compareB, ledB);
+        } 
 
         let activeLedger = { actors: {}, masterLog: [], totalDamage: 0, maxRounds: 1 };
 
@@ -2352,7 +2375,7 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                     let m = activeLedger.actors[trueName];
                     m.isAlly = m.isAlly || a.isAlly || a.type === "character" || a.type === "familiar";
                     m.master = m.master || a.master; 
-                    m.damageDealt += (a.damageDealt || 0); m.healingDealt += (a.healingDealt || 0); m.hits += (a.hits || 0); m.misses += (a.misses || 0);
+                    m.damageDealt += (a.damageDealt || 0); m.healingDealt += (a.healingDealt || 0); m.overkill = (m.overkill || 0) + (a.overkill || 0); m.overheal = (m.overheal || 0) + (a.overheal || 0); m.hits += (a.hits || 0); m.misses += (a.misses || 0);
                     m.crits += (a.crits || 0); m.critMisses += (a.critMisses || 0); m.nat1s += (a.nat1s || 0); m.nat20s += (a.nat20s || 0);
                     m.kills += (a.kills || 0); m.mitigated += (a.mitigated || 0); m.heroPoints += (a.heroPoints || 0); m.heroPointCrits += (a.heroPointCrits || 0);
                     m.expectedDamage = (m.expectedDamage || 0) + (a.expectedDamage || 0);
@@ -2544,21 +2567,13 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 needsMigrationSave = true;
             }
         });
-
         if (needsMigrationSave && isGM && !isMeta && this.selectedEncounter !== "current" && this.selectedEncounter !== "exploration") {
-            let hDb = foundry.utils.deepClone(historyDb);
-            let eDb = foundry.utils.deepClone(exploreDb);
-            let sDb = foundry.utils.deepClone(simDb);
-            
-            if (hDb[this.selectedEncounter]) { 
-                hDb[this.selectedEncounter] = activeLedger; 
-                game.settings.set('pf2e-holodeck', 'combatHistory', hDb); 
-            } else if (eDb[this.selectedEncounter]) { 
-                eDb[this.selectedEncounter] = activeLedger; 
-                game.settings.set('pf2e-holodeck', 'explorationHistory', eDb); 
-            } else if (sDb[this.selectedEncounter]) { 
-                sDb[this.selectedEncounter] = activeLedger; 
-                game.settings.set('pf2e-holodeck', 'holodeckHistory', sDb); 
+            if (historyDb[this.selectedEncounter]) {
+                await window.ForensicsDB.saveEncounter('combatHistory', this.selectedEncounter, activeLedger);
+            } else if (exploreDb[this.selectedEncounter]) {
+                await window.ForensicsDB.saveEncounter('explorationHistory', this.selectedEncounter, activeLedger);
+            } else if (simDb[this.selectedEncounter]) {
+                await window.ForensicsDB.saveEncounter('holodeckHistory', this.selectedEncounter, activeLedger);
             }
         }
 
@@ -2679,6 +2694,22 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
         
         let luckiest = { name: "None", avg: 0 };
         let unluckiest = { name: "None", avg: 21 };
+        let nat20King = { name: "None", count: 0 };
+        let nat1King = { name: "None", count: 0 };
+        let heroPointStats = { spent: 0, crits: 0 };
+        let modImpactMap = {};
+        processedLogs.forEach(l => {
+            if (l.isDivider || l.isTurnSummary || !Array.isArray(l.modFlips)) return;
+            l.modFlips.forEach(f => {
+                if (!modImpactMap[f.label]) {
+                    modImpactMap[f.label] = { label: f.label, total: 0, upgrades: 0, downgrades: 0, sample: `${f.fromDeg} -> ${f.toDeg}` };
+                }
+                modImpactMap[f.label].total++;
+                if (f.direction === "upgrade") modImpactMap[f.label].upgrades++;
+                else modImpactMap[f.label].downgrades++;
+            });
+        });
+        const modImpact = Object.values(modImpactMap).sort((a, b) => b.total - a.total).slice(0, 8);
         let partyActualDmg = 0, partyExpectedDmg = 0;
         let enemyActualDmg = 0, enemyExpectedDmg = 0;
         let enemyDamageTypesPool = {};
@@ -2708,6 +2739,12 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             if (totalD20sRolled >= 3) {
                 if (avgD20Val > luckiest.avg) luckiest = { name: a.name, avg: avgD20Val };
                 if (avgD20Val < unluckiest.avg) unluckiest = { name: a.name, avg: avgD20Val };
+            }
+            if ((a.nat20s || 0) > nat20King.count) nat20King = { name: a.name, count: a.nat20s };
+            if ((a.nat1s || 0) > nat1King.count) nat1King = { name: a.name, count: a.nat1s };
+            if (a.isAlly) {
+                heroPointStats.spent += (a.heroPoints || 0);
+                heroPointStats.crits += (a.heroPointCrits || 0);
             }
             
             const totalAttacks = (a.hits || 0) + (a.misses || 0) + (a.crits || 0) + (a.critMisses || 0);
@@ -2949,8 +2986,15 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 addSlice("Mitigated (Blocked)", totalMitigated, "#44aaff");
             }
 
+            const overkill = a.overkill || 0;
+            const overheal = a.overheal || 0;
+            const effectiveDamage = Math.max(0, (a.damageDealt || 0) - overkill);
+            const effectiveHealing = Math.max(0, (a.healingDealt || 0) - overheal);
+
             const combatantData = { 
-                ...a, kills: a.kills || 0, assists: assistCounts[a.name] || 0, healingDealt: a.healingDealt || 0, accuracy, d20Graph, 
+                ...a, kills: a.kills || 0, assists: assistCounts[a.name] || 0, healingDealt: a.healingDealt || 0,
+                overkill, overheal, effectiveDamage, effectiveHealing, mostRolledNumber,
+                accuracy, d20Graph, 
                 maxDamageDealt, maxDamageTaken, maxHealDealt, avgD20Display, totalChecks, successRate, totalTurnTimeStr, avgTurnTimeStr, maxTurnTimeStr, isAlly,
                 abilityBreakdown, mapBreakdown, damageSources, healingSources, 
                 dodgeChance, dodgeTooltip, saveChance, saveTooltip, incomingAttacks: a.incomingAttacks, incomingSaves: a.incomingSaves,
@@ -2987,7 +3031,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
 
             
                     master.damageDealt += (p.damageDealt || 0);
+                    master.overkill = (master.overkill || 0) + (p.overkill || 0);
+                    master.effectiveDamage = Math.max(0, master.damageDealt - master.overkill);
                     master.healingDealt += (p.healingDealt || 0);
+                    master.overheal = (master.overheal || 0) + (p.overheal || 0);
+                    master.effectiveHealing = Math.max(0, master.healingDealt - master.overheal);
                     master.kills += (p.kills || 0);
                     master.hits += (p.hits || 0);
                     master.misses += (p.misses || 0);
@@ -3210,10 +3258,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             viewMode: this.viewMode,
             expandedActors: this.expandedActors,
             expandedLogs: this.expandedLogs,
-            hasData: Object.keys(activeLedger.actors).length > 0,
-            isGM, canAudit, showAdvanced, isExploration, isMeta, viewMode: this.viewMode,
+            hasData: Object.keys(activeLedger.actors).length > 0 || this.viewMode === "compare" || this.viewMode === "dossier",
+            isGM, canAudit, showAdvanced, isExploration, isMeta,
             pcs, npcs, rounds, actorGroups,
             historyKeys, exploreKeys, simKeys, selectedEncounter: this.selectedEncounter,
+            compareOptions, compareA: this.compareA, compareB: this.compareB, comparison,
             dossier: dossier,
             stats: {
                 partyCount: pcs.length, enemyCount: npcs.length,
@@ -3223,10 +3272,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             pitBoss: {
                 luckiestName: luckiest.avg > 0 ? luckiest.name : "N/A", luckiestAvg: luckiest.avg > 0 ? luckiest.avg.toFixed(1) : "-",
                 unluckiestName: unluckiest.avg < 21 ? unluckiest.name : "N/A", unluckiestAvg: unluckiest.avg < 21 ? unluckiest.avg.toFixed(1) : "-",
+                nat20King, nat1King, heroPointStats, modImpact,
                 partySkewStr: partySkew > 0 ? `+${partySkew}%` : `${partySkew}%`, partySkewColor: partySkew > 0 ? "#44ff44" : (partySkew < 0 ? "#ff6666" : "#888"),
                 enemySkewStr: enemySkew > 0 ? `+${enemySkew}%` : `${enemySkew}%`, enemySkewColor: enemySkew > 0 ? "#44ff44" : (enemySkew < 0 ? "#ff6666" : "#888"),
                 pieSlices, legendItems, partyPaceStr, enemyPaceStr,
-                timePieSlices, timeLegendItems, synergy:synergy
+                timePieSlices, timeLegendItems, synergy: synergy
             },
             graph: {
                 partyPoints: partyPoints.join(" "), enemyPoints: enemyPoints.join(" "),
@@ -3263,6 +3313,22 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                 this.render({ force: true });
             });
         }
+
+        const compareSelectA = this.element.querySelector('#compare-select-a');
+        if (compareSelectA) {
+            compareSelectA.addEventListener('change', (e) => {
+                this.compareA = e.target.value;
+                this.render({ force: true });
+            });
+        }
+
+        const compareSelectB = this.element.querySelector('#compare-select-b');
+        if (compareSelectB) {
+            compareSelectB.addEventListener('change', (e) => {
+                this.compareB = e.target.value;
+                this.render({ force: true });
+            });
+        }
     } 
 }
 window.CombatForensicsApp = CombatForensicsApp;
@@ -3284,9 +3350,32 @@ Hooks.once('init', () => {
     });
 });
 
-Hooks.once('ready', () => {
+Hooks.once('ready', async () => {
+    await window.ForensicsDB.init();
     window.CombatParser.restoreLiveBackup();
     if (game.user.isGM) setInterval(() => { window.CombatParser.saveExplorationArchive(); }, 30 * 60 * 1000); 
+});
+
+// Snapshot exact HP deltas before PF2e applies damage/healing for accurate Overkill & Overheal tracking
+Hooks.on('preUpdateActor', (actor, changes) => {
+    const hpChange = foundry.utils.getProperty(changes, "system.attributes.hp.value");
+    const tempChange = foundry.utils.getProperty(changes, "system.attributes.hp.temp");
+    if (hpChange === undefined && tempChange === undefined) return;
+
+    const oldHp = actor.system?.attributes?.hp?.value ?? 0;
+    const oldTemp = actor.system?.attributes?.hp?.temp ?? 0;
+    const maxHp = actor.system?.attributes?.hp?.max ?? 0;
+    const newHp = hpChange !== undefined ? hpChange : oldHp;
+    const newTemp = tempChange !== undefined ? tempChange : oldTemp;
+
+    const snap = {
+        oldHp, newHp, oldTemp, newTemp, maxHp,
+        actualLoss: Math.max(0, (oldHp + oldTemp) - (newHp + newTemp)),
+        actualGain: Math.max(0, newHp - oldHp),
+        ts: Date.now()
+    };
+    window.CombatParser._recentHpDeltas.set(actor.uuid, snap);
+    window.CombatParser._recentHpDeltas.set(actor.id, snap);
 });
 
 Hooks.on('canvasReady', () => {
@@ -3418,6 +3507,7 @@ Hooks.on('deleteCombat', async (combat) => {
 Hooks.on('renderCombatTracker', async (app, html, data) => {
     const trackerElement = (app.element instanceof HTMLElement) ? app.element : (html.length ? html[0] : html);
     if (!trackerElement) return;
+    if (app.isPopout || trackerElement.id === "combat-popout" || trackerElement.closest("#combat-popout")) return;
     await new Promise(resolve => requestAnimationFrame(resolve));
     const header = trackerElement.querySelector('.combat-tracker-header') || trackerElement.querySelector('.directory-header');
     if (!header || trackerElement.querySelector('.combat-parser-container')) return;

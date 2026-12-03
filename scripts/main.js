@@ -208,6 +208,36 @@ class HolodeckHUD extends HandlebarsApplicationMixin(ApplicationV2) {
 }
 
 window.Holodeck = {
+    _snapshotCombat: function() {
+        const combat = game.combats?.find(c => c.scene?.id === canvas.scene?.id) || game.combat;
+        if (!combat) return null;
+        return {
+            started: combat.started,
+            round: combat.round,
+            turn: combat.turn,
+            combatants: combat.combatants.map(c => c.toObject())
+        };
+    },
+
+    _restoreCombat: async function(combatSnapshot) {
+        if (!combatSnapshot || !canvas.scene) return;
+        let combat = game.combats?.find(c => c.scene?.id === canvas.scene.id) || game.combat;
+        if (!combat) {
+            combat = await Combat.create({ scene: canvas.scene.id });
+        }
+        const existingIds = combat.combatants.map(c => c.id);
+        if (existingIds.length > 0) {
+            await combat.deleteEmbeddedDocuments("Combatant", existingIds);
+        }
+        if (combatSnapshot.combatants?.length > 0) {
+            await combat.createEmbeddedDocuments("Combatant", combatSnapshot.combatants, { keepId: true });
+        }
+        await combat.update({
+            round: combatSnapshot.round,
+            turn: combatSnapshot.turn
+        });
+    },
+
     toggleSimulation: async function() {
         if (!canvas.scene) {
             ui.notifications.warn("Holodeck | No active scene detected.");
@@ -219,7 +249,10 @@ window.Holodeck = {
         if (!isSimActive) {
             console.log("PF2e Holodeck | Initializing Simulation Protocol...");
             
-            const backupPayloads = canvas.scene.tokens.map(t => t.toObject());
+            const backupPayloads = {
+                tokens: canvas.scene.tokens.map(t => t.toObject()),
+                combat: this._snapshotCombat()
+            };
             await canvas.scene.setFlag('pf2e-holodeck', 'pristineBackup', backupPayloads);
 
             await this.saveState("Simulation Start");
@@ -241,8 +274,11 @@ window.Holodeck = {
 
             const backupPayloads = canvas.scene.getFlag('pf2e-holodeck', 'pristineBackup');
             if (backupPayloads) {
-                // Defensive Context: Force Foundry to use the original campaign token IDs
-                await canvas.scene.createEmbeddedDocuments("Token", backupPayloads, { keepId: true });
+                const tokenArray = Array.isArray(backupPayloads) ? backupPayloads : (backupPayloads.tokens || []);
+                await canvas.scene.createEmbeddedDocuments("Token", tokenArray, { keepId: true });
+                if (!Array.isArray(backupPayloads) && backupPayloads.combat) {
+                    await this._restoreCombat(backupPayloads.combat);
+                }
             } else {
                 ui.notifications.error("Holodeck | Critical Error: Pristine backup missing!");
             }
@@ -254,7 +290,6 @@ window.Holodeck = {
             ui.notifications.info("Holodeck | Simulation Terminated. Reality restored.");
         }
         
-        // Push the update to the UI if it is currently open
         if (window.combatForensicsInstance && window.combatForensicsInstance.rendered) {
             window.combatForensicsInstance.render({ force: true });
         }
@@ -271,7 +306,6 @@ window.Holodeck = {
             let tokenData = token.toObject();
             if (tokenData.actorLink) {
                 tokenData.actorLink = false;
-                // V14 Fix: Added foundry.utils prefix
                 foundry.utils.setProperty(tokenData, "flags.pf2e-holodeck.isProtected", true);
             }
             payloads.push(tokenData);
@@ -286,7 +320,10 @@ window.Holodeck = {
         }
 
         let currentStates = matrix.getFlag('pf2e-holodeck', 'simulations') || {};
-        currentStates[stateName] = payloads;
+        currentStates[stateName] = {
+            tokens: payloads,
+            combat: this._snapshotCombat()
+        };
 
         await matrix.setFlag('pf2e-holodeck', 'simulations', currentStates);
         ui.notifications.info(`Holodeck | Simulation state '${stateName}' securely archived.`);
@@ -315,8 +352,11 @@ window.Holodeck = {
             await canvas.scene.deleteEmbeddedDocuments("Token", currentTokenIds);
         }
 
-        // Defensive Context: Keep original IDs so history tracking doesn't break
-        await canvas.scene.createEmbeddedDocuments("Token", payload, { keepId: true });
+        const tokenArray = Array.isArray(payload) ? payload : (payload.tokens || []);
+        await canvas.scene.createEmbeddedDocuments("Token", tokenArray, { keepId: true });
+        if (!Array.isArray(payload) && payload.combat) {
+            await this._restoreCombat(payload.combat);
+        }
         
         ui.notifications.info(`Holodeck | Reality overwritten. State '${stateName}' is now active.`);
     },
@@ -360,7 +400,6 @@ window.Holodeck = {
 
         for (let token of canvas.scene.tokens) {
             let tokenData = token.toObject();
-            // V14 Fix: Added foundry.utils prefix
             if (foundry.utils.getProperty(tokenData, "flags.pf2e-holodeck.isProtected")) continue;
 
             const baseActor = game.actors.get(token.actorId);
@@ -373,9 +412,9 @@ window.Holodeck = {
                 items: syntheticActorData.items
             });
 
-            for (let [stateName, payloadArray] of Object.entries(currentStates)) {
+            for (let [stateName, stateEntry] of Object.entries(currentStates)) {
+                const payloadArray = Array.isArray(stateEntry) ? stateEntry : (stateEntry.tokens || []);
                 for (let savedToken of payloadArray) {
-                    // V14 Fix: Added foundry.utils prefix
                     if (savedToken.actorId === baseActor.id && !foundry.utils.getProperty(savedToken, "flags.pf2e-holodeck.isProtected")) {
                         savedToken.actorData = savedToken.actorData || {};
                         savedToken.actorData.system = syntheticActorData.system;

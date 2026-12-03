@@ -33,6 +33,7 @@
                </select>
 
          {{#if isGM}}
+                <button type="button" class="forensics-btn" data-action="broadcastReport" data-tooltip="Post After-Action Report to Chat" style="background: #112a3a; border-color: #44ddff; color: #44ddff;"><i class="fas fa-bullhorn"></i></button>
                 <button type="button" class="forensics-btn" data-action="createManualLog" data-tooltip="Add Manual Log" style="background: #333311; border-color: #ffff44; color: #ffff44;"><i class="fas fa-plus-circle"></i></button>
                 <button type="button" class="forensics-btn" data-action="deleteEncounter" data-tooltip="Delete Selected Encounter" style="background: #441111; border-color: #ff4444; color: #ff6666;"><i class="fas fa-calendar-times"></i></button>
                 <button type="button" class="forensics-btn" data-action="exportData" data-tooltip="Export to Journal" style="background: #113311; border-color: #44ff44; color: #44ff44;"><i class="fas fa-book"></i></button>
@@ -65,6 +66,9 @@
         </button>
         <button type="button" class="forensics-nav-btn {{#if (eq viewMode 'dossier')}}active{{else}}inactive{{/if}}" data-action="setViewMode" data-mode="dossier">
             <i class="fas fa-id-card"></i> Dossier
+        </button>
+        <button type="button" class="forensics-nav-btn {{#if (eq viewMode 'compare')}}active{{else}}inactive{{/if}}" data-action="setViewMode" data-mode="compare">
+            <i class="fas fa-balance-scale"></i> Compare
         </button>
     </div>
 
@@ -121,6 +125,24 @@
                                             <span class="stat-label">Unluckiest:</span> 
                                             <span class="stat-value unluckiest">{{pitBoss.unluckiestName}} <span class="sub-val">({{pitBoss.unluckiestAvg}})</span></span>
                                         </div>
+                                        {{#if pitBoss.nat20King.count}}
+                                        <div class="pitboss-stat-row">
+                                            <span class="stat-label">Nat 20s:</span>
+                                            <span class="stat-value" style="color: #ffcc00;">{{pitBoss.nat20King.name}} <span class="sub-val">({{pitBoss.nat20King.count}})</span></span>
+                                        </div>
+                                        {{/if}}
+                                        {{#if pitBoss.nat1King.count}}
+                                        <div class="pitboss-stat-row">
+                                            <span class="stat-label">Nat 1 Curse:</span>
+                                            <span class="stat-value" style="color: #ff4444;">{{pitBoss.nat1King.name}} <span class="sub-val">({{pitBoss.nat1King.count}})</span></span>
+                                        </div>
+                                        {{/if}}
+                                        {{#if pitBoss.heroPointStats.spent}}
+                                        <div class="pitboss-stat-row">
+                                            <span class="stat-label">Hero Points:</span>
+                                            <span class="stat-value" style="color: #44ddff;">{{pitBoss.heroPointStats.spent}} Used <span class="sub-val">({{pitBoss.heroPointStats.crits}} Crits)</span></span>
+                                        </div>
+                                        {{/if}}
                                     </div>
                                 </div>
 
@@ -225,6 +247,19 @@
                                     </div>
                                 </div>
                                 {{/if}}
+                            {{#if pitBoss.modImpact.length}}
+                                <div class="pitboss-card insight-card" style="border-color: #44ddff !important;">
+                                    <div class="pitboss-card-title"><i class="fas fa-bolt"></i> Modifiers Mattered</div>
+                                    <div class="pitboss-stat-content" style="max-height: 125px; overflow-y: auto; padding-right: 4px;">
+                                        {{#each pitBoss.modImpact}}
+                                        <div class="pitboss-stat-row" data-tooltip="Upgrades: {{upgrades}} | Downgrades: {{downgrades}} (e.g., {{sample}})">
+                                            <span class="stat-label">{{label}}:</span>
+                                            <span class="stat-value" style="color: #44ddff;">{{total}} <span class="sub-val">Flips</span></span>
+                                        </div>
+                                        {{/each}}
+                                    </div>
+                                </div>
+                                {{/if}}
                             </div>
 
                             <div class="pitboss-row charts-row">
@@ -319,10 +354,28 @@
                         
                         {{!-- TOP STAT ROW W/ SYNERGY INJECTION --}}
                         <div style="display: flex; flex-wrap: wrap; justify-content: space-around; gap: 10px; text-align: center; margin-bottom: 15px; border-bottom: 1px dashed #333; padding-bottom: 15px;">
-                            <div>
+                            <div data-tooltip="Nat 20s: {{nat20s}} | Nat 1s: {{nat1s}} | Most Rolled: {{mostRolledNumber}}">
                                 <div style="font-size: 0.7em; color: #888; text-transform: uppercase; letter-spacing: 1px;">Average d20</div>
-                                <div style="color: #ffcc00; font-weight: bold; font-size: 1.2em;">{{avgD20Display}}</div>
+                                <div style="color: #ffcc00; font-weight: bold; font-size: 1.2em;">{{avgD20Display}} <span style="font-size: 0.65em; color: #aaa;">(20:{{nat20s}} / 1:{{nat1s}})</span></div>
                             </div>
+                            {{#if overkill}}
+                            <div style="border-left: 1px solid #333; padding-left: 15px;" data-tooltip="Effective Damage: {{effectiveDamage}} | Wasted Overkill: {{overkill}}">
+                                <div style="font-size: 0.7em; color: #888; text-transform: uppercase; letter-spacing: 1px;">Effective / OVK</div>
+                                <div style="color: #ff8844; font-weight: bold; font-size: 1.2em;">{{effectiveDamage}} <span style="font-size: 0.65em; color: #aaa;">(-{{overkill}})</span></div>
+                            </div>
+                            {{/if}}
+                            {{#if overheal}}
+                            <div style="border-left: 1px solid #333; padding-left: 15px;" data-tooltip="Effective Healing: {{effectiveHealing}} | Overheal: {{overheal}}">
+                                <div style="font-size: 0.7em; color: #888; text-transform: uppercase; letter-spacing: 1px;">Effective Heal</div>
+                                <div style="color: #88cc88; font-weight: bold; font-size: 1.2em;">{{effectiveHealing}} <span style="font-size: 0.65em; color: #aaa;">(-{{overheal}})</span></div>
+                            </div>
+                            {{/if}}
+                            {{#if heroPoints}}
+                            <div style="border-left: 1px solid #333; padding-left: 15px;">
+                                <div style="font-size: 0.7em; color: #888; text-transform: uppercase; letter-spacing: 1px;">Hero Points</div>
+                                <div style="color: #44ddff; font-weight: bold; font-size: 1.2em;">{{heroPoints}} <span style="font-size: 0.65em; color: #ffcc00;">({{heroPointCrits}} Crit)</span></div>
+                            </div>
+                            {{/if}}
                             <div style="border-left: 1px solid #333; padding-left: 15px;">
                                 <div style="font-size: 0.7em; color: #888; text-transform: uppercase; letter-spacing: 1px;">Best Action</div>
                                 <div style="color: #44aaff; font-weight: bold; font-size: 1.2em;">{{maxDamageDealt}} DMG</div>
@@ -840,11 +893,17 @@
                                     End of Turn: {{source}} ({{formattedTime}})
                                 </div>
                             {{else}}
-                                <details class="forensics-action-card" style="border-bottom: 1px solid rgba(255, 255, 255, 0.05); cursor: pointer;" data-log-id="{{id}}" {{#if (lookup ../../expandedLogs id)}}open{{/if}}>
+                                <details class="forensics-action-card {{#if isSuspect}}suspect-log-row{{/if}}" style="border-bottom: 1px solid rgba(255, 255, 255, 0.05); cursor: pointer;" data-log-id="{{id}}" {{#if (lookup ../../expandedLogs id)}}open{{/if}}>
                                     <summary style="display: flex; list-style: none; padding: 8px 12px; align-items: center;">
-                                        <div style="flex: 0 0 10%; color: #777;">{{round}}</div>
+                                        <div style="flex: 0 0 10%; color: #777;">
+                                            {{#if isSuspect}}<i class="fas fa-exclamation-triangle suspect-badge" data-tooltip="{{suspectReason}}"></i>{{/if}}
+                                            {{round}}
+                                        </div>
                                         <div style="flex: 0 0 25%; color: #44aaff; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{source}}</div>
-                                        <div style="flex: 0 0 25%; color: {{#if (eq target 'None')}}#888{{else}}#ff6666{{/if}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{{target}}</div>
+                                        <div style="flex: 0 0 25%; color: {{#if (eq target 'None')}}#888{{else}}#ff6666{{/if}}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">
+                                            {{target}}
+                                            {{#each modFlips}}<span class="mod-flip-pill" data-tooltip="{{label}} ({{modifier}}): {{fromDeg}} -> {{toDeg}}">⚡ {{label}}</span>{{/each}}
+                                        </div>
                                       <div style="flex: 1; text-align: right; font-weight: bold; color: {{#if (eq type 'Damage')}}#ff6666{{else if (eq type 'Heal')}}#44ff44{{else}}#ffcc00{{/if}};">
                                             {{{result}}}
                                             {{#if ../../canAudit}}
@@ -1080,7 +1139,80 @@
                     {{/if}}
                 </div>
             {{/if}}
-               
+
+            {{#if (eq viewMode 'compare')}}
+                <div class="compare-container">
+                    <div class="compare-picker-bar">
+                        <div class="compare-picker-col">
+                            <label><i class="fas fa-flask" style="color:#44aaff;"></i> Baseline Run (A)</label>
+                            <select id="compare-select-a">
+                                {{#each compareOptions}}
+                                    <option value="{{value}}" {{#if (eq ../compareA value)}}selected{{/if}}>[{{group}}] {{label}}</option>
+                                {{/each}}
+                            </select>
+                        </div>
+                        <div class="compare-vs">VS</div>
+                        <div class="compare-picker-col">
+                            <label><i class="fas fa-vial" style="color:#ffaa00;"></i> Variant Run (B)</label>
+                            <select id="compare-select-b">
+                                {{#each compareOptions}}
+                                    <option value="{{value}}" {{#if (eq ../compareB value)}}selected{{/if}}>[{{group}}] {{label}}</option>
+                                {{/each}}
+                            </select>
+                        </div>
+                    </div>
+
+                    {{#if comparison.hasBoth}}
+                        <div class="compare-section-title">Encounter Metrics Delta (B vs A)</div>
+                        <table class="compare-table">
+                            <thead>
+                                <tr>
+                                    <th>Metric</th>
+                                    <th style="color:#44aaff;">Run A</th>
+                                    <th style="color:#ffaa00;">Run B</th>
+                                    <th style="text-align:right;">Delta</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {{#each comparison.rows}}
+                                <tr>
+                                    <td style="font-weight:bold; color:#ddd;">{{label}}</td>
+                                    <td>{{valA}}</td>
+                                    <td>{{valB}}</td>
+                                    <td style="text-align:right; font-weight:bold; color:{{diffColor}};">{{diffStr}}</td>
+                                </tr>
+                                {{/each}}
+                            </tbody>
+                        </table>
+
+                        <div class="compare-section-title" style="margin-top:18px;">Combatant Performance Diff</div>
+                        <table class="compare-table">
+                            <thead>
+                                <tr>
+                                    <th>Combatant</th>
+                                    <th style="color:#44aaff;">Run A (DMG / DPR / BLKD)</th>
+                                    <th style="color:#ffaa00;">Run B (DMG / DPR / BLKD)</th>
+                                    <th style="text-align:right;">DMG Delta</th>
+                                </tr>
+                            </thead>
+                            <tbody>
+                                {{#each comparison.actorDiffs}}
+                                <tr>
+                                    <td style="font-weight:bold; color:{{#if isAlly}}#44aaff{{else}}#ff6666{{/if}};">{{name}}</td>
+                                    <td>{{dmgA}} / {{dprA}} / {{mitA}}</td>
+                                    <td>{{dmgB}} / {{dprB}} / {{mitB}}</td>
+                                    <td style="text-align:right; font-weight:bold; color:{{dmgDeltaColor}};">{{dmgDeltaStr}}</td>
+                                </tr>
+                                {{/each}}
+                            </tbody>
+                        </table>
+                    {{else}}
+                        <div style="text-align: center; color: #888; padding: 40px; font-style: italic;">
+                            Archive at least two encounters or Holodeck simulations to compare runs side-by-side.
+                        </div>
+                    {{/if}}
+                </div>
+            {{/if}}
 
         {{else}}
             <div style="text-align: center; color: #888; padding: 40px; font-style: italic;">

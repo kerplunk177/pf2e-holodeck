@@ -290,3 +290,98 @@ details[open] .actor-summary-header::before {
     background: #555;
     border-radius: 10px;
 }
+/* SUSPECT LOG WARNINGS & MODIFIERS MATTER BADGES */
+.suspect-log-row {
+    border-left: 3px solid #ffaa00 !important;
+    background: rgba(255, 170, 0, 0.06) !important;
+}
+.suspect-badge {
+    color: #ffaa00;
+    margin-right: 5px;
+    cursor: help;
+}
+.mod-flip-pill {
+    display: inline-block;
+    margin-left: 6px;
+    padding: 1px 5px;
+    font-size: 0.72em;
+    font-weight: bold;
+    color: #44ddff;
+    background: rgba(68, 221, 255, 0.12);
+    border: 1px solid rgba(68, 221, 255, 0.4);
+    border-radius: 3px;
+    cursor: help;
+    vertical-align: middle;
+}
+
+/* HOLODECK A/B COMPARISON VIEW */
+.compare-container {
+    padding: 10px;
+}
+.compare-picker-bar {
+    display: flex;
+    align-items: flex-end;
+    gap: 12px;
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid #333;
+    border-radius: 4px;
+    padding: 12px;
+    margin-bottom: 16px;
+}
+.compare-picker-col {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 5px;
+}
+.compare-picker-col label {
+    font-size: 0.8em;
+    font-weight: bold;
+    text-transform: uppercase;
+    color: #ccc;
+}
+.compare-picker-col select {
+    width: 100%;
+    padding: 6px;
+    background: #111;
+    color: #eee;
+    border: 1px solid #555;
+    border-radius: 3px;
+}
+.compare-vs {
+    font-weight: 900;
+    color: #ff4444;
+    padding-bottom: 7px;
+    font-size: 1.1em;
+}
+.compare-section-title {
+    color: #ffaa00;
+    font-weight: bold;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    font-size: 0.85em;
+    border-bottom: 1px solid #444;
+    padding-bottom: 4px;
+    margin-bottom: 8px;
+}
+.compare-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 0.9em;
+    background: rgba(15, 15, 20, 0.9);
+    border: 1px solid #333;
+}
+.compare-table th {
+    text-align: left;
+    padding: 8px 10px;
+    background: #14141c;
+    border-bottom: 2px solid #444;
+    color: #aaa;
+    font-size: 0.82em;
+    text-transform: uppercase;
+}
+.compare-table td {
+    padding: 7px 10px;
+    border-bottom: 1px solid rgba(255, 255, 255, 0.06);
+    color: #ccc;
+}
