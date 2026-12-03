@@ -1073,7 +1073,7 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             broadcastReport: async function() {
                 if (!game.user.isGM) return ui.notifications.warn("Only the GM can broadcast After-Action Reports.");
                 const ctx = await this._prepareContext({});
-                if (!ctx.hasData) return ui.notifications.warn("Combat Forensics | No data in this encounter to broadcast.");
+                if (!ctx.pcs || ctx.pcs.length === 0) return ui.notifications.warn("Combat Forensics | No party data in this encounter to broadcast.");
                 const labelMap = {
                     current: "Live Combat",
                     exploration: "Live Exploration",
