@@ -21,6 +21,7 @@ window.CombatParser = {
     ledger: { actors: {}, masterLog: [], totalDamage: 0, startTime: null, maxRounds: 1, currentTurnStart: null, currentCombatant: null, currentTurnRound: null },
     explorationLedger: { actors: {}, masterLog: [], totalDamage: 0, startTime: null, maxRounds: 1 },
     _recentHpDeltas: new Map(),
+    _cycleReactions: new Map(),
 
     getCanonicalName: function(actorDoc, alias) {
         if (!actorDoc) return alias || "Unknown";
@@ -79,6 +80,7 @@ window.CombatParser = {
 
     resetLedger: function() {
         this.ledger = { actors: {}, masterLog: [], totalDamage: 0, startTime: Date.now(), maxRounds: 1, currentTurnStart: null, currentCombatant: null, currentTurnRound: null };
+        this._cycleReactions.clear();
         console.log("PF2e Holodeck | Tactical ledger wiped clean.");
     },
 
@@ -353,17 +355,22 @@ window.CombatParser = {
                    obsStats.advanced.providedCover = (obsStats.advanced.providedCover || 0) + 1;
                });
            }
+           const rollOpts = Array.isArray(context.options) ? context.options : [];
            const isSave = context.type === "saving-throw";
            const isSkill = context.type === "skill-check" || context.type === "perception-check";
+           const isRecoveryCheck = context.type === "recovery-check" || rollOpts.includes("recovery-check") || /recovery check/i.test(fullText);
+           const isFlatCheck = !isRecoveryCheck && (context.type === "flat-check" || rollOpts.includes("check:type:flat") || rollOpts.includes("flat-check"));
            const isDamageRoll = message.isDamageRoll || context.type === "damage-roll";
            const hasAppliedDamage = !!systemFlags.appliedDamage;
            const hasAoEPayload = message.flags?.["aoe-easy-resolve"]?.damageTotal !== undefined;
 
-            const isBaseCard = context.type === "spell-cast" || context.type === "action" || context.type === "spell-effect";
+           const isConsumableCard = message.item?.type === "consumable" || rollOpts.includes("item:type:consumable");
+           const isExplicitReactionCard = rollOpts.includes("item:action-cost:reaction") || message.item?.system?.actionType?.value === "reaction";
+           const isBaseCard = context.type === "spell-cast" || context.type === "action" || context.type === "spell-effect" || isConsumableCard || isExplicitReactionCard;
            const isSpellCard = context.type === "spell-cast";
            const hasSynergyKeyword = /(?:guardian's taunt|wellspring surge|taunt penalty|hunted shot)/i.test(fullText);
 
-           if (isBaseCard && !isSpellCard && !hasSynergyKeyword && !hasAoEPayload && !message.isDamageRoll && !(message.rolls && message.rolls.length > 0)) return;
+           if (isBaseCard && !isSpellCard && !isConsumableCard && !isExplicitReactionCard && !hasSynergyKeyword && !hasAoEPayload && !message.isDamageRoll && !(message.rolls && message.rolls.length > 0)) return;
 
            const isStandardItemCard = message.flags?.pf2e?.context?.type === "item-chat" || (!message.flags?.pf2e?.context?.type && message.item);
            const isNarrative = !isStandardItemCard && (/(?:takes|taking|applied|healed|restored|reduced by|mitigated|recovered)[^\d]*\d+/i.test(fullText) || hasSynergyKeyword);
@@ -371,7 +378,7 @@ window.CombatParser = {
            const isAoESummary = lowerFull.includes("resolution summary") || lowerFull.includes("save summary");
            
            let isSynergyTextOnly = false;
-           if (!isDamageTaken && !isAttack && !isSave && !isSkill && !isDamageRoll && !hasAppliedDamage && !isNarrative && !hasAoEPayload && !isAoESummary && !isSpellCard) {
+           if (!isDamageTaken && !isAttack && !isSave && !isSkill && !isFlatCheck && !isRecoveryCheck && !isDamageRoll && !hasAppliedDamage && !isNarrative && !hasAoEPayload && !isAoESummary && !isSpellCard && !isConsumableCard && !isExplicitReactionCard) {
                if (hasSynergyKeyword) {
                    isSynergyTextOnly = true;
                } else return; 
@@ -398,14 +405,31 @@ window.CombatParser = {
 
             if (isSynergyTextOnly) return;
 
-            // --- SPELL/ACTION TRACKING (Critical for AoE Fallback) ---
-            if (isBaseCard && !hasAoEPayload && !message.isDamageRoll && !(message.rolls && message.rolls.length > 0)) {
+            // --- SPELL / CONSUMABLE / REACTION CARD TRACKING ---
+            if (isBaseCard && !isAttack && !isSave && !isSkill && !isFlatCheck && !isRecoveryCheck && !hasAoEPayload && !message.isDamageRoll && !(message.rolls && message.rolls.length > 0)) {
                 let currentRound = game.combat ? game.combat.round : 1;
                 if (currentRound > activeLedger.maxRounds) activeLedger.maxRounds = currentRound;
+
+                const cycleCount = this._cycleReactions.get(resolvedOwner) || 0;
+                const cardRes = window.ForensicsAnalytics
+                    ? window.ForensicsAnalytics.evaluateCardTelemetry(stats, msgActor, message, context, systemFlags, fullText, false, cycleCount)
+                    : { arbitrationFlag: null, reactionTriggered: false, detailNote: null };
+
+                if (cardRes.reactionTriggered && !skipBackup) {
+                    this._cycleReactions.set(resolvedOwner, cycleCount + 1);
+                }
+
+                const cardType = isConsumableCard ? "Consumable" : (cardRes.reactionTriggered ? "Reaction" : "Spell");
+                let detailStr = cardRes.detailNote || "Ability or spell cast.";
+                if (cardRes.arbitrationFlag) {
+                    detailStr += `<br><span style="color:#ff88ff; font-weight:bold;">⚖️ Arbitration Required: ${cardRes.arbitrationFlag}</span>`;
+                }
                 
                 let logEntry = {
-                    id: foundry.utils.randomID(), round: currentRound, source: resolvedOwner, target: "AoE / Zone",
-                    type: "Spell", name: actionName, result: "ACTIVATED", detail: "Ability or spell cast.", damageVal: 0, healVal: 0, tags: [], minion: minionName
+                    id: foundry.utils.randomID(), round: currentRound, source: resolvedOwner, target: isConsumableCard ? resolvedOwner : "AoE / Zone",
+                    type: cardType, name: actionName, result: cardRes.reactionTriggered ? "REACTION" : "ACTIVATED",
+                    detail: detailStr, damageVal: 0, healVal: 0, tags: cardRes.arbitrationFlag ? ["⚖️ Arbitrate"] : [],
+                    arbitrationFlag: cardRes.arbitrationFlag || null, minion: minionName
                 };
                 if (stats) stats.history.push(logEntry);
                 activeLedger.masterLog.push(logEntry);
@@ -413,7 +437,7 @@ window.CombatParser = {
                 return;
             }
 
-            const isApplication = !isDamageRoll && !isAttack && !isSave && !isSkill && (isDamageTaken || hasAppliedDamage || isNarrative || hasAoEPayload || isAoESummary);
+            const isApplication = !isDamageRoll && !isAttack && !isSave && !isSkill && !isFlatCheck && !isRecoveryCheck && (isDamageTaken || hasAppliedDamage || isNarrative || hasAoEPayload || isAoESummary);
 
             if (isApplication) {
                 let attackerName = "Unknown Source";
@@ -764,6 +788,10 @@ window.CombatParser = {
                         }
                     }
 
+                    if (window.ForensicsAnalytics) {
+                        window.ForensicsAnalytics.evaluateApplicationTelemetry(aStats, tName !== "None" ? activeLedger.actors[tName] : null, app);
+                    }
+
                     // Check preUpdateActor HP snapshot for exact Overkill / Overheal
                     let overkillVal = 0;
                     let overhealVal = 0;
@@ -893,8 +921,8 @@ window.CombatParser = {
                 return;
             }
 
-            // --- ATTACK & SAVE PHASE ---
-            if (isAttack || isSave || isSkill) {
+            // --- ATTACK, SAVE, SKILL, FLAT & RECOVERY PHASE ---
+            if (isAttack || isSave || isSkill || isFlatCheck || isRecoveryCheck) {
                 if (!msgActor) return;
 
                 const actorName = resolvedOwner;
@@ -998,6 +1026,8 @@ window.CombatParser = {
                 if (isAttack) rollType = "Attack";
                 if (isSave) rollType = "Save";
                 if (isSkill) rollType = "Skill";
+                if (isFlatCheck) rollType = "Flat Check";
+                if (isRecoveryCheck) rollType = "Recovery";
 
                 let resultText = "UNKNOWN";
                 if (outcome) resultText = outcome.toUpperCase();
@@ -1038,6 +1068,48 @@ window.CombatParser = {
                     }
                 }
 
+                // Determine whether this roll occurred outside the actor's (or their master's) active combat turn
+                let isOffTurn = false;
+                if (!skipBackup && game.combat && game.combat.started && game.combat.combatant) {
+                    const activeC = game.combat.combatant;
+                    const activeCanon = this.getCanonicalName(activeC.actor, activeC.name);
+                    const activeTurnOwner = this.resolveOwner(activeCanon, activeC.actor, activeC.name);
+                    const activeTurnMaster = this.getMasterName(activeC.actor, activeC.name);
+                    if (activeTurnOwner && actorName !== activeTurnOwner && ownerMaster !== activeTurnOwner && actorName !== activeTurnMaster) {
+                        isOffTurn = true;
+                    }
+                }
+
+                let arbitrationFlag = null;
+                if (window.ForensicsAnalytics) {
+                    const cycleCount = this._cycleReactions.get(actorName) || 0;
+                    const telRes = window.ForensicsAnalytics.evaluateRollTelemetry({
+                        actorStats: stats,
+                        msgActor,
+                        context,
+                        systemFlags,
+                        fullText,
+                        messageItem: message.item,
+                        isAttack,
+                        isSave,
+                        isSkill,
+                        isFlatCheck,
+                        isRecoveryCheck,
+                        d20Val,
+                        totalVal,
+                        isCrit,
+                        isSucc,
+                        isOffTurn,
+                        reactionsThisCycle: cycleCount
+                    });
+                    if (telRes.tags.length > 0) robustTags.push(...telRes.tags);
+                    if (telRes.extraLines.length > 0) extraDetails.push(...telRes.extraLines);
+                    arbitrationFlag = telRes.arbitrationFlag;
+                    if (telRes.reactionTriggered && !skipBackup) {
+                        this._cycleReactions.set(actorName, cycleCount + 1);
+                    }
+                }
+
                 let detailHtml = `<b>Total:</b> ${totalVal} (d20: ${d20Val} + ${modVal})`;
                 if (extraDetails.length > 0) {
                     detailHtml += `<br><div style="margin-top:6px; padding-top:6px; border-top:1px dashed #444; font-size:0.85em; line-height:1.4;">${extraDetails.join('<br>')}</div>`;
@@ -1046,7 +1118,7 @@ window.CombatParser = {
                 const logEntry = {
                     id: foundry.utils.randomID(), round: currentRound, source: actorName, target: targetName,
                     type: rollType, name: actionName, result: resultText,
-                    detail: detailHtml, damageVal: 0, healVal: 0, tags: robustTags, modFlips, minion: minionName
+                    detail: detailHtml, damageVal: 0, healVal: 0, tags: robustTags, modFlips, arbitrationFlag, minion: minionName
                 };
                 stats.history.push(logEntry);
                 activeLedger.masterLog.push(logEntry);
@@ -1068,6 +1140,60 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
         actions: {
             setViewMode: async function(event, target) {
                 this.viewMode = target.dataset.mode;
+                this.render({ force: true });
+            },
+            resolveArbitration: async function(event, target) {
+                event.preventDefault();
+                event.stopPropagation();
+                const requiredRole = game.settings.get('pf2e-holodeck', 'auditPermission') || 4;
+                if (game.user.role < requiredRole) return;
+
+                const logId = target.dataset.logId;
+                let encName = this.selectedEncounter;
+                let targetLedger = encName === "current" ? window.CombatParser.ledger :
+                                   encName === "exploration" ? window.CombatParser.explorationLedger : null;
+                let dbName = null;
+
+                if (!targetLedger) {
+                    const found = await window.ForensicsDB.findEncounter(encName);
+                    targetLedger = found.ledger;
+                    dbName = found.dbName;
+                }
+                if (!targetLedger) return;
+
+                const lEntry = targetLedger.masterLog.find(l => l.id === logId);
+                if (!lEntry || !lEntry.arbitrationFlag) return;
+
+                lEntry.arbitrationFlag = null;
+                lEntry.arbitrationResolved = true;
+                if (Array.isArray(lEntry.tags)) {
+                    lEntry.tags = lEntry.tags.filter(t => !t.startsWith("⚖️"));
+                    lEntry.tags.push("✓ GM Approved");
+                }
+
+                const sStats = targetLedger.actors[lEntry.source];
+                if (sStats) {
+                    if (sStats.telemetry) {
+                        sStats.telemetry.arbitrationFlags = Math.max(0, (sStats.telemetry.arbitrationFlags || 0) - 1);
+                    }
+                    const hist = (sStats.history || []).find(h => h.id === logId);
+                    if (hist) {
+                        hist.arbitrationFlag = null;
+                        hist.arbitrationResolved = true;
+                    }
+                }
+
+                const flatLedger = JSON.parse(JSON.stringify(targetLedger));
+                if (dbName) {
+                    await window.ForensicsDB.saveEncounter(dbName, encName, flatLedger);
+                } else if (encName === "current") {
+                    window.CombatParser.ledger = flatLedger;
+                    await game.settings.set('pf2e-holodeck', 'activeTactical', flatLedger);
+                } else if (encName === "exploration") {
+                    window.CombatParser.explorationLedger = flatLedger;
+                }
+
+                ui.notifications.info("Combat Forensics | Reaction arbitration approved.");
                 this.render({ force: true });
             },
             broadcastReport: async function() {
@@ -2119,7 +2245,9 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
         const isGM = game.user.isGM;
 
         const canAudit = game.user.role >= (game.settings.get('pf2e-holodeck', 'auditPermission') || 4);
-        const showAdvanced = !(game.settings.get('pf2e-holodeck', 'simplifiedMetrics') || false);
+        const telemetryLevel = game.settings.get('pf2e-holodeck', 'telemetryLevel') ?? 3;
+        const showAdvanced = telemetryLevel >= 2;
+        const showDeepTelemetry = telemetryLevel >= 3;
 
         const historyDb = await window.ForensicsDB.getDb('combatHistory');
         const exploreDb = await window.ForensicsDB.getDb('explorationHistory');
@@ -2424,13 +2552,16 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
                     if (a.advanced) {
                         m.advanced.providedCover = (m.advanced.providedCover || 0) + (a.advanced.providedCover || 0);
                         m.advanced.interruptedEnemy = (m.advanced.interruptedEnemy || 0) + (a.advanced.interruptedEnemy || 0);
-    m.advanced.interruptedFriendly = (m.advanced.interruptedFriendly || 0) + (a.advanced.interruptedFriendly || 0);
+                        m.advanced.interruptedFriendly = (m.advanced.interruptedFriendly || 0) + (a.advanced.interruptedFriendly || 0);
                         m.advanced.huntedShots += (a.advanced.huntedShots || 0);
                         m.advanced.huntedShotDmg += (a.advanced.huntedShotDmg || 0);
                         m.advanced.taunts += (a.advanced.taunts || 0);
                         m.advanced.tauntTriggers += (a.advanced.tauntTriggers || 0);
                         m.advanced.surges += (a.advanced.surges || 0);
                         m.advanced.surgeFriendlyDmg += (a.advanced.surgeFriendlyDmg || 0);
+                    }
+                    if (a.telemetry && window.ForensicsAnalytics) {
+                        window.ForensicsAnalytics.mergeTelemetry(m, a.telemetry);
                     }
                     
                     let safeHistory = Array.isArray(a.history) ? a.history : Object.values(a.history || {});
@@ -2990,10 +3121,11 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             const overheal = a.overheal || 0;
             const effectiveDamage = Math.max(0, (a.damageDealt || 0) - overkill);
             const effectiveHealing = Math.max(0, (a.healingDealt || 0) - overheal);
+            const deepTelemetry = window.ForensicsAnalytics ? window.ForensicsAnalytics.formatActorTelemetry(a) : { hasAny: false };
 
             const combatantData = { 
                 ...a, kills: a.kills || 0, assists: assistCounts[a.name] || 0, healingDealt: a.healingDealt || 0,
-                overkill, overheal, effectiveDamage, effectiveHealing, mostRolledNumber,
+                overkill, overheal, effectiveDamage, effectiveHealing, mostRolledNumber, deepTelemetry,
                 accuracy, d20Graph, 
                 maxDamageDealt, maxDamageTaken, maxHealDealt, avgD20Display, totalChecks, successRate, totalTurnTimeStr, avgTurnTimeStr, maxTurnTimeStr, isAlly,
                 abilityBreakdown, mapBreakdown, damageSources, healingSources, 
@@ -3259,7 +3391,7 @@ class CombatForensicsApp extends foundry.applications.api.HandlebarsApplicationM
             expandedActors: this.expandedActors,
             expandedLogs: this.expandedLogs,
             hasData: Object.keys(activeLedger.actors).length > 0 || this.viewMode === "compare" || this.viewMode === "dossier",
-            isGM, canAudit, showAdvanced, isExploration, isMeta,
+            isGM, canAudit, showAdvanced, showDeepTelemetry, isExploration, isMeta,
             pcs, npcs, rounds, actorGroups,
             historyKeys, exploreKeys, simKeys, selectedEncounter: this.selectedEncounter,
             compareOptions, compareA: this.compareA, compareB: this.compareB, comparison,
@@ -3335,7 +3467,25 @@ window.CombatForensicsApp = CombatForensicsApp;
 
 Hooks.once('init', () => {
     game.settings.register('pf2e-holodeck', 'activeTactical', { name: "Active Combat Backup", scope: 'world', config: false, type: window.CombatLedgerData, default: {} });
-    game.settings.register('pf2e-holodeck', 'simplifiedMetrics', { name: "Simplified Metrics", hint: "Hides advanced analytics (Pit Boss charts, ability profiles) to focus only on raw damage and rolls. Ideal for keeping the UI clean for players.", scope: 'world', config: true, type: Boolean, default: false });
+    game.settings.register('pf2e-holodeck', 'simplifiedMetrics', { name: "Simplified Metrics (Legacy)", scope: 'world', config: false, type: Boolean, default: false });
+    game.settings.register('pf2e-holodeck', 'telemetryLevel', {
+        name: "Telemetry Depth",
+        hint: "Controls how much combat forensics data is displayed. Simplified shows raw damage/rolls only; Standard shows core charts; Advanced Telemetry unlocks Heartbreak Meter, Maneuvers, Save Splits, Range/Off-Guard, IWR, Attrition, and Reaction Arbitration.",
+        scope: 'world',
+        config: true,
+        type: Number,
+        choices: {
+            1: "Simplified (Damage & Rolls Only)",
+            2: "Standard (Core Forensics)",
+            3: "Advanced Telemetry (Full Flight Recorder)"
+        },
+        default: 3,
+        onChange: () => {
+            if (window.combatForensicsInstance && window.combatForensicsInstance.rendered) {
+                window.combatForensicsInstance.render({ force: true });
+            }
+        }
+    });
     game.settings.register('pf2e-holodeck', 'auditPermission', { name: "Attribution Audit Role", hint: "The minimum Foundry user role allowed to reassign timeline damage and swap actor allegiances.", scope: 'world', config: true, type: Number, choices: { 1: "Player", 2: "Trusted Player", 3: "Assistant GM", 4: "Game Master" }, default: 4 });
 
     game.keybindings.register('pf2e-holodeck', 'toggle-analytics', {
@@ -3394,26 +3544,31 @@ Hooks.on('createChatMessage', (message) => {
     const context = systemFlags.context || {};
     const fullText = `${message.flavor || ""} ${message.content || ""}`.toLowerCase();
     
+    const rollOpts = Array.isArray(context.options) ? context.options : [];
     const isDamageTaken = context.type === "damage-taken" || fullText.includes("damage taken");
     const isAttack = context.type === "attack-roll" || context.type === "spell-attack-roll";
     const isSave = context.type === "saving-throw";
     const isSkill = context.type === "skill-check" || context.type === "perception-check";
+    const isRecoveryCheck = context.type === "recovery-check" || rollOpts.includes("recovery-check") || fullText.includes("recovery check");
+    const isFlatCheck = context.type === "flat-check" || rollOpts.includes("check:type:flat") || rollOpts.includes("flat-check");
     const isDamageRoll = message.isDamageRoll || context.type === "damage-roll";
     const hasAppliedDamage = !!systemFlags.appliedDamage;
     const hasAoEPayload = message.flags?.["aoe-easy-resolve"]?.damageTotal !== undefined;
 
-    const isBaseCard = context.type === "spell-cast" || context.type === "action" || context.type === "spell-effect";
+    const isConsumableCard = message.item?.type === "consumable" || rollOpts.includes("item:type:consumable");
+    const isExplicitReactionCard = rollOpts.includes("item:action-cost:reaction") || message.item?.system?.actionType?.value === "reaction";
+    const isBaseCard = context.type === "spell-cast" || context.type === "action" || context.type === "spell-effect" || isConsumableCard || isExplicitReactionCard;
     const isSpellCard = context.type === "spell-cast";
     const hasSynergyKeyword = /(?:guardian's taunt|wellspring surge|taunt penalty|hunted shot)/i.test(fullText);
 
-    if (isBaseCard && !isSpellCard && !hasSynergyKeyword && !hasAoEPayload && !message.isDamageRoll && !(message.rolls && message.rolls.length > 0)) return;
+    if (isBaseCard && !isSpellCard && !isConsumableCard && !isExplicitReactionCard && !hasSynergyKeyword && !hasAoEPayload && !message.isDamageRoll && !(message.rolls && message.rolls.length > 0)) return;
 
     const isNarrative = /(?:takes|taking|applied|healed|restored|reduced by|mitigated|recovered)[^\d]*\d+/i.test(fullText) || /(?:unscathed|completely absorbing|guardian's taunt|wellspring surge|taunt penalty|hunted shot)/i.test(fullText);
     const isAoESummary = fullText.includes("resolution summary") || fullText.includes("save summary");
     
     const isUndo = fullText.includes("applied to") && fullText.includes("reverted");
 
-    if (!isDamageTaken && !isAttack && !isSave && !isSkill && !isDamageRoll && !hasAppliedDamage && !isNarrative && !hasAoEPayload && !isAoESummary && !isUndo && !isSpellCard) return;
+    if (!isDamageTaken && !isAttack && !isSave && !isSkill && !isFlatCheck && !isRecoveryCheck && !isDamageRoll && !hasAppliedDamage && !isNarrative && !hasAoEPayload && !isAoESummary && !isUndo && !isSpellCard && !isConsumableCard && !isExplicitReactionCard) return;
 
     window.CombatParser.parseMessage(message);
 
@@ -3421,6 +3576,13 @@ Hooks.on('createChatMessage', (message) => {
     if (window.combatForensicsInstance && window.combatForensicsInstance.rendered) window.combatForensicsInstance.render();
 });
 Hooks.on('updateCombat', (combat, changed) => {
+    if ((changed.turn !== undefined || changed.round !== undefined) && combat.started && combat.combatant && changed.started !== false) {
+        const c = combat.combatant;
+        const rawName = c ? c.name : null;
+        const canonicalName = c ? window.CombatParser.getCanonicalName(c.actor, rawName) : null;
+        const activeName = canonicalName ? window.CombatParser.resolveOwner(canonicalName, c.actor, rawName) : null;
+        if (activeName) window.CombatParser._cycleReactions.set(activeName, 0);
+    }
     if (!game.user.isGM) return;
     const activeLedger = window.CombatParser.ledger;
     if (combat.round > activeLedger.maxRounds) activeLedger.maxRounds = combat.round;
@@ -3442,6 +3604,9 @@ Hooks.on('updateCombat', (combat, changed) => {
             let canonicalName = c ? window.CombatParser.getCanonicalName(c.actor, rawName) : null;
             activeLedger.currentCombatant = canonicalName ? window.CombatParser.resolveOwner(canonicalName, c.actor) : null;
             activeLedger.currentTurnRound = combat.round;
+            if (activeLedger.currentCombatant) {
+                window.CombatParser._cycleReactions.set(activeLedger.currentCombatant, 0);
+            }
         } else {
             activeLedger.currentTurnStart = null;
             activeLedger.currentCombatant = null;
@@ -3457,6 +3622,7 @@ Hooks.on('updateCombat', (combat, changed) => {
 });
 
 Hooks.on('combatStart', async (combat, updateData) => {
+    window.CombatParser._cycleReactions.clear();
     if (game.user.isGM) {
         if (window.CombatParser.ledger && window.CombatParser.ledger.totalDamage > 0) {
             await window.CombatParser.saveArchive();

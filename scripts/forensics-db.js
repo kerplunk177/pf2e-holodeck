@@ -370,6 +370,425 @@ for (const hookName of ["createJournalEntry", "updateJournalEntry", "deleteJourn
 window.ForensicsAnalytics = {
     DEGREE_LABELS: ["Crit Fail", "Failure", "Success", "Crit Success"],
 
+    MANEUVER_SLUGS: {
+        "action:demoralize": "Demoralize",
+        "action:trip": "Trip",
+        "action:grapple": "Grapple",
+        "action:shove": "Shove",
+        "action:disarm": "Disarm",
+        "action:reposition": "Reposition",
+        "action:feint": "Feint",
+        "action:bon-mot": "Bon Mot",
+        "action:recall-knowledge": "Recall Knowledge",
+        "action:tumble-through": "Tumble Through",
+        "action:battle-medicine": "Battle Medicine",
+        "action:aid": "Aid",
+        "action:create-a-diversion": "Create a Diversion",
+        "action:dirty-trick": "Dirty Trick"
+    },
+
+    STRIKE_REACTION_SLUGS: [
+        "reactive-strike", "attack-of-opportunity", "stand-still",
+        "opportune-backstab", "opportune-riposte", "retributive-strike",
+        "implement-interruption", "snap-shot", "no-escape", "not-so-fast"
+    ],
+
+    EXTRA_REACTION_SLUGS: [
+        "tactical-reflexes", "combat-reflexes", "quick-shield-block",
+        "divine-reflexes", "reflexive-shield", "improved-opportune-riposte",
+        "tactical-cadence"
+    ],
+
+    EXPLICIT_REACTION_SLUGS: [
+        "action:reactive-strike", "action:attack-of-opportunity", "action:shield-block",
+        "action:nimble-dodge", "action:retributive-strike", "action:opportune-backstab",
+        "action:stand-still", "action:opportune-riposte", "action:intercept-attack",
+        "action:glimpse-of-redemption", "action:liberating-step", "action:implement-interruption"
+    ],
+
+    ensureTelemetry(actorStats) {
+        if (!actorStats) return null;
+        if (!actorStats.telemetry) {
+            actorStats.telemetry = {
+                nearMisses: 0,
+                nearCrits: 0,
+                maneuvers: {},
+                attacksVsOffGuard: 0,
+                attacksTotalTracked: 0,
+                flankingAttacks: 0,
+                distanceSum: 0,
+                distanceCount: 0,
+                maxDistance: 0,
+                flatChecks: 0,
+                flatChecksPassed: 0,
+                savesByType: {
+                    fortitude: { total: 0, resisted: 0 },
+                    reflex: { total: 0, resisted: 0 },
+                    will: { total: 0, resisted: 0 }
+                },
+                weaknessDmg: 0,
+                weaknessTriggers: 0,
+                immunityBlocks: 0,
+                timesDowned: 0,
+                recoveryChecks: 0,
+                recoveryPassed: 0,
+                spellsByRank: {},
+                focusSpent: 0,
+                consumablesUsed: 0,
+                reactions: 0,
+                inferredReactions: 0,
+                arbitrationFlags: 0
+            };
+        }
+        return actorStats.telemetry;
+    },
+
+    mergeTelemetry(targetActor, srcTel) {
+        if (!srcTel) return;
+        const dst = this.ensureTelemetry(targetActor);
+        const numKeys = [
+            "nearMisses", "nearCrits", "attacksVsOffGuard", "attacksTotalTracked",
+            "flankingAttacks", "distanceSum", "distanceCount", "flatChecks",
+            "flatChecksPassed", "weaknessDmg", "weaknessTriggers", "immunityBlocks",
+            "timesDowned", "recoveryChecks", "recoveryPassed", "focusSpent",
+            "consumablesUsed", "reactions", "inferredReactions", "arbitrationFlags"
+        ];
+        numKeys.forEach(k => dst[k] = (dst[k] || 0) + (srcTel[k] || 0));
+        if ((srcTel.maxDistance || 0) > (dst.maxDistance || 0)) dst.maxDistance = srcTel.maxDistance;
+
+        if (srcTel.maneuvers) {
+            for (const [mName, mData] of Object.entries(srcTel.maneuvers)) {
+                if (!dst.maneuvers[mName]) dst.maneuvers[mName] = { total: 0, succ: 0, crit: 0 };
+                dst.maneuvers[mName].total += (mData.total || 0);
+                dst.maneuvers[mName].succ += (mData.succ || 0);
+                dst.maneuvers[mName].crit += (mData.crit || 0);
+            }
+        }
+        if (srcTel.savesByType) {
+            for (const sType of ["fortitude", "reflex", "will"]) {
+                if (srcTel.savesByType[sType]) {
+                    dst.savesByType[sType].total += (srcTel.savesByType[sType].total || 0);
+                    dst.savesByType[sType].resisted += (srcTel.savesByType[sType].resisted || 0);
+                }
+            }
+        }
+        if (srcTel.spellsByRank) {
+            for (const [rank, count] of Object.entries(srcTel.spellsByRank)) {
+                dst.spellsByRank[rank] = (dst.spellsByRank[rank] || 0) + (count || 0);
+            }
+        }
+    },
+
+    inspectActorReactions(actorDoc) {
+        const result = {
+            hasStrikeReaction: false,
+            strikeReactionName: null,
+            maxReactions: 1,
+            extraFeats: []
+        };
+        if (!actorDoc || !actorDoc.items) return result;
+
+        for (const item of actorDoc.items) {
+            const slug = (item.slug || item.system?.slug || "").toLowerCase();
+            const name = item.name || "";
+            const lowerName = name.toLowerCase();
+            const isReactionItem = item.system?.actionType?.value === "reaction";
+
+            if (slug === "boundless-reprisals" || lowerName.includes("boundless reprisals")) {
+                result.maxReactions = 99;
+                result.extraFeats.push(name);
+            } else if (this.EXTRA_REACTION_SLUGS.includes(slug) || /tactical reflexes|combat reflexes|quick shield block|divine reflexes/i.test(lowerName)) {
+                if (result.maxReactions < 99) result.maxReactions += 1;
+                result.extraFeats.push(name);
+            }
+
+            if (this.STRIKE_REACTION_SLUGS.includes(slug) ||
+                (isReactionItem && /(?:reactive strike|attack of opportunity|retributive strike|opportune|riposte|stand still|interruption|not so fast)/i.test(lowerName))) {
+                result.hasStrikeReaction = true;
+                if (!result.strikeReactionName) result.strikeReactionName = name;
+            }
+        }
+        return result;
+    },
+
+    evaluateRollTelemetry({ actorStats, msgActor, context, systemFlags, fullText, messageItem, isAttack, isSave, isSkill, isFlatCheck, isRecoveryCheck, d20Val, totalVal, isCrit, isSucc, isOffTurn, reactionsThisCycle }) {
+        const tel = this.ensureTelemetry(actorStats);
+        const options = Array.isArray(context?.options) ? context.options : [];
+        const domains = Array.isArray(context?.domains) ? context.domains : [];
+        const lowerText = (fullText || "").toLowerCase();
+        const tags = [];
+        const extraLines = [];
+        let arbitrationFlag = null;
+        let reactionTriggered = false;
+
+        // 1. Heartbreak Meter (Missed by 1 / Missed Crit by 1)
+        const dcVal = parseInt(context?.dc?.value);
+        if (!isNaN(dcVal) && (isAttack || isSave || isSkill)) {
+            if (totalVal === dcVal - 1 && !isSucc && !isCrit) {
+                tel.nearMisses++;
+                tags.push("Missed by 1");
+                extraLines.push(`<span style="color:#ff8866; font-weight:bold;">💔 Heartbreaker: Missed DC ${dcVal} by 1</span>`);
+            } else if (totalVal === dcVal + 9 && isSucc && !isCrit) {
+                tel.nearCrits++;
+                tags.push("Crit Missed by 1");
+                extraLines.push(`<span style="color:#ffcc66; font-weight:bold;">💔 Heartbreaker: Missed Crit by 1</span>`);
+            }
+        }
+
+        // 2. Combat Skill Actions & Maneuvers
+        if (isSkill) {
+            for (const [slug, label] of Object.entries(this.MANEUVER_SLUGS)) {
+                if (options.includes(slug) || lowerText.includes(label.toLowerCase())) {
+                    if (!tel.maneuvers[label]) tel.maneuvers[label] = { total: 0, succ: 0, crit: 0 };
+                    tel.maneuvers[label].total++;
+                    if (isCrit) {
+                        tel.maneuvers[label].succ++;
+                        tel.maneuvers[label].crit++;
+                    } else if (isSucc) {
+                        tel.maneuvers[label].succ++;
+                    }
+                    break;
+                }
+            }
+        }
+
+        // 3. Flat Checks & Recovery Checks
+        if (isRecoveryCheck) {
+            tel.recoveryChecks++;
+            if (isSucc || isCrit) tel.recoveryPassed++;
+        } else if (isFlatCheck) {
+            tel.flatChecks++;
+            if (isSucc || isCrit) tel.flatChecksPassed++;
+        }
+
+        // 4. Positioning, Off-Guard Exploitation, Flanking & Range
+        if (isAttack) {
+            tel.attacksTotalTracked++;
+            if (options.includes("target:condition:off-guard") || options.includes("target:condition:flat-footed")) {
+                tel.attacksVsOffGuard++;
+            }
+            if (options.includes("self:flanking") || options.includes("flanking")) {
+                tel.flankingAttacks++;
+            }
+            const distOpt = options.find(o => /^target:distance:\d+$/.test(o));
+            if (distOpt) {
+                const dist = parseInt(distOpt.split(":")[2]);
+                if (!isNaN(dist)) {
+                    tel.distanceSum += dist;
+                    tel.distanceCount++;
+                    if (dist > tel.maxDistance) tel.maxDistance = dist;
+                }
+            }
+        }
+
+        // 5. Save Breakdown by Defense (Fort / Ref / Will)
+        if (isSave) {
+            let saveKey = null;
+            if (domains.includes("fortitude") || lowerText.includes("fortitude")) saveKey = "fortitude";
+            else if (domains.includes("reflex") || lowerText.includes("reflex")) saveKey = "reflex";
+            else if (domains.includes("will") || lowerText.includes("will")) saveKey = "will";
+            if (saveKey && tel.savesByType[saveKey]) {
+                tel.savesByType[saveKey].total++;
+                if (isCrit) tel.savesByType[saveKey].resisted += 1.0;
+                else if (isSucc) tel.savesByType[saveKey].resisted += 0.5;
+            }
+        }
+
+        // 6. Reaction Economy & Idiot-Proof Off-Turn Strike Arbitration
+        const isExplicitReaction =
+            options.includes("item:action-cost:reaction") ||
+            messageItem?.system?.actionType?.value === "reaction" ||
+            options.some(o => this.EXPLICIT_REACTION_SLUGS.includes(o));
+
+        if (isExplicitReaction || (isAttack && isOffTurn)) {
+            reactionTriggered = true;
+            const info = this.inspectActorReactions(msgActor);
+            const cycleCount = (reactionsThisCycle || 0) + 1;
+            tel.reactions++;
+
+            if (!isExplicitReaction && isOffTurn) {
+                tel.inferredReactions++;
+                if (info.hasStrikeReaction) {
+                    tags.push(`⚡ Inferred: ${info.strikeReactionName}`);
+                    extraLines.push(`<span style="color:#44ddff;">⚡ Off-turn strike inferred as <b>${info.strikeReactionName}</b> (Reaction #${cycleCount}/${info.maxReactions === 99 ? "∞" : info.maxReactions})</span>`);
+                    if (cycleCount > info.maxReactions) {
+                        arbitrationFlag = `Multiple Off-Turn Strikes (#${cycleCount}/${info.maxReactions}): No extra reaction feat (e.g., Tactical Reflexes) detected on sheet. Verify Readied Action, ally grant, or forgotten turn advance.`;
+                    }
+                } else {
+                    tags.push("⚖️ Arbitrate: Off-Turn Strike");
+                    arbitrationFlag = `Off-Turn Strike: ${actorStats.name} has no strike-reaction feat on sheet. Verify Readied Action, ally reaction grant, or out-of-turn roll.`;
+                }
+            } else if (isExplicitReaction && cycleCount > info.maxReactions) {
+                tags.push("⚖️ Arbitrate: Multi-Reaction");
+                arbitrationFlag = `Multiple Reactions (#${cycleCount}/${info.maxReactions}) in one turn cycle. Verify extra reaction feat or forgotten turn advance.`;
+            }
+
+            if (arbitrationFlag) {
+                tel.arbitrationFlags++;
+                extraLines.push(`<span style="color:#ff88ff; font-weight:bold;">⚖️ Arbitration Required: ${arbitrationFlag}</span>`);
+            }
+        }
+
+        return { tags, extraLines, arbitrationFlag, reactionTriggered };
+    },
+
+    evaluateApplicationTelemetry(aStats, tStats, app) {
+        if (!app || app.isHealing) return;
+        const text = app.contextText || "";
+
+        if (aStats) {
+            const aTel = this.ensureTelemetry(aStats);
+            // Catch PF2e weakness bonus damage (e.g., "weakness 5", "increased by 10")
+            const weakRegex = /(?:weakness[^\d]*(\d+)|increased by[^\d]*(\d+))/ig;
+            let wMatch;
+            let weakBonus = 0;
+            while ((wMatch = weakRegex.exec(text)) !== null) {
+                weakBonus += parseInt(wMatch[1] || wMatch[2] || 0);
+            }
+            if (weakBonus > 0) {
+                aTel.weaknessDmg += weakBonus;
+                aTel.weaknessTriggers++;
+            }
+            if (app.valueTotal === 0 && /(?:immune|immunity)/i.test(text)) {
+                aTel.immunityBlocks++;
+            }
+        }
+
+        if (tStats && app.isKill && tStats.isAlly) {
+            const tTel = this.ensureTelemetry(tStats);
+            tTel.timesDowned++;
+        }
+    },
+
+    evaluateCardTelemetry(actorStats, msgActor, message, context, systemFlags, fullText, isOffTurn, reactionsThisCycle) {
+        if (!actorStats) return { arbitrationFlag: null, reactionTriggered: false, detailNote: null };
+        const tel = this.ensureTelemetry(actorStats);
+        const options = Array.isArray(context?.options) ? context.options : [];
+        const item = message.item;
+        let arbitrationFlag = null;
+        let reactionTriggered = false;
+        let detailNote = null;
+
+        // Spell slot & Focus burn
+        const isSpell = context.type === "spell-cast" || item?.type === "spell" || !!systemFlags.casting;
+        if (isSpell) {
+            const traits = item?.system?.traits?.value || [];
+            const isCantrip = traits.includes("cantrip") || options.includes("spell:trait:cantrip") || options.includes("item:trait:cantrip");
+            const isFocus = traits.includes("focus") || options.includes("spell:trait:focus") || options.includes("item:trait:focus");
+            if (isFocus) {
+                tel.focusSpent++;
+                detailNote = "Focus Point spent.";
+            } else if (!isCantrip) {
+                const rankOpt = options.find(o => /^(?:spell:rank|item:level):\d+$/.test(o));
+                const rank = systemFlags.casting?.level || item?.system?.level?.value || (rankOpt ? parseInt(rankOpt.split(":")[2]) : null);
+                if (rank && rank > 0) {
+                    const rKey = String(rank);
+                    tel.spellsByRank[rKey] = (tel.spellsByRank[rKey] || 0) + 1;
+                    detailNote = `Rank ${rank} spell slot expended.`;
+                }
+            }
+        }
+
+        // Consumable burn
+        if (item?.type === "consumable" || options.includes("item:type:consumable")) {
+            tel.consumablesUsed++;
+            detailNote = detailNote ? `${detailNote} Consumable expended.` : "Consumable expended.";
+        }
+
+        // Explicit non-attack Reaction cards (Shield Block, Nimble Dodge, Retributive Strike, etc.)
+        const isExplicitReaction =
+            options.includes("item:action-cost:reaction") ||
+            item?.system?.actionType?.value === "reaction" ||
+            options.some(o => this.EXPLICIT_REACTION_SLUGS.includes(o));
+
+        if (isExplicitReaction) {
+            reactionTriggered = true;
+            const info = this.inspectActorReactions(msgActor);
+            const cycleCount = (reactionsThisCycle || 0) + 1;
+            tel.reactions++;
+            if (cycleCount > info.maxReactions) {
+                arbitrationFlag = `Multiple Reactions (#${cycleCount}/${info.maxReactions}) in one turn cycle. Verify Quick Shield Block / extra reaction feat or forgotten turn advance.`;
+                tel.arbitrationFlags++;
+            }
+        }
+
+        return { arbitrationFlag, reactionTriggered, detailNote };
+    },
+
+    formatActorTelemetry(a) {
+        const t = a.telemetry || {};
+        const totalOffGuardPct = (t.attacksTotalTracked || 0) > 0 ? Math.round(((t.attacksVsOffGuard || 0) / t.attacksTotalTracked) * 100) : null;
+        const avgRange = (t.distanceCount || 0) > 0 ? Math.round(t.distanceSum / t.distanceCount) : null;
+
+        const fmtSave = (obj) => (!obj || !obj.total) ? null : {
+            pct: Math.round((obj.resisted / obj.total) * 100),
+            total: obj.total
+        };
+        const saves = {
+            fort: fmtSave(t.savesByType?.fortitude),
+            ref: fmtSave(t.savesByType?.reflex),
+            will: fmtSave(t.savesByType?.will)
+        };
+        const hasSaveSplit = !!(saves.fort || saves.ref || saves.will);
+
+        const maneuvers = Object.entries(t.maneuvers || {})
+            .map(([name, m]) => ({
+                name,
+                total: m.total,
+                succ: m.succ,
+                crit: m.crit,
+                pct: m.total > 0 ? Math.round((m.succ / m.total) * 100) : 0
+            }))
+            .sort((x, y) => y.total - x.total);
+
+        const spellRankParts = Object.entries(t.spellsByRank || {})
+            .sort((x, y) => parseInt(y[0]) - parseInt(x[0]))
+            .map(([r, c]) => `${c}x R${r}`);
+        const totalSlots = Object.values(t.spellsByRank || {}).reduce((s, c) => s + c, 0);
+
+        const flatCheckPct = (t.flatChecks || 0) > 0 ? Math.round(((t.flatChecksPassed || 0) / t.flatChecks) * 100) : null;
+
+        const hasAny =
+            (t.nearMisses || 0) > 0 || (t.nearCrits || 0) > 0 ||
+            maneuvers.length > 0 || totalOffGuardPct !== null || avgRange !== null ||
+            (t.flatChecks || 0) > 0 || hasSaveSplit ||
+            (t.weaknessDmg || 0) > 0 || (t.immunityBlocks || 0) > 0 ||
+            (t.timesDowned || 0) > 0 || (t.recoveryChecks || 0) > 0 ||
+            totalSlots > 0 || (t.focusSpent || 0) > 0 || (t.consumablesUsed || 0) > 0 ||
+            (t.reactions || 0) > 0 || (t.arbitrationFlags || 0) > 0;
+
+        return {
+            hasAny,
+            nearMisses: t.nearMisses || 0,
+            nearCrits: t.nearCrits || 0,
+            offGuardPct: totalOffGuardPct,
+            attacksVsOffGuard: t.attacksVsOffGuard || 0,
+            attacksTotalTracked: t.attacksTotalTracked || 0,
+            flankingAttacks: t.flankingAttacks || 0,
+            avgRange,
+            maxDistance: t.maxDistance || 0,
+            flatChecks: t.flatChecks || 0,
+            flatChecksPassed: t.flatChecksPassed || 0,
+            flatCheckPct,
+            saves,
+            hasSaveSplit,
+            maneuvers,
+            weaknessDmg: t.weaknessDmg || 0,
+            weaknessTriggers: t.weaknessTriggers || 0,
+            immunityBlocks: t.immunityBlocks || 0,
+            timesDowned: t.timesDowned || 0,
+            recoveryChecks: t.recoveryChecks || 0,
+            recoveryPassed: t.recoveryPassed || 0,
+            spellRankStr: spellRankParts.join(", "),
+            totalSlots,
+            focusSpent: t.focusSpent || 0,
+            consumablesUsed: t.consumablesUsed || 0,
+            reactions: t.reactions || 0,
+            inferredReactions: t.inferredReactions || 0,
+            arbitrationFlags: t.arbitrationFlags || 0
+        };
+    },
+
     calcDegree(total, dc, d20) {
         let deg = total >= dc + 10 ? 3 : (total >= dc ? 2 : (total > dc - 10 ? 1 : 0));
         if (d20 === 20) deg = Math.min(3, deg + 1);
@@ -457,6 +876,12 @@ window.ForensicsAnalytics = {
             partyD20Sum: 0, partyD20Count: 0,
             enemyD20Sum: 0, enemyD20Count: 0,
             modFlips: 0,
+            partyDowns: 0,
+            partySlotsSpent: 0,
+            partyConsumables: 0,
+            partyReactions: 0,
+            partyWeaknessDmg: 0,
+            partyNearMisses: 0,
             actors: {}
         };
         if (!ledger) return summary;
@@ -498,6 +923,14 @@ window.ForensicsAnalytics = {
                 summary.partyKills += (a.kills || 0);
                 summary.partyD20Sum += dSum;
                 summary.partyD20Count += dCnt;
+                if (a.telemetry) {
+                    summary.partyDowns += (a.telemetry.timesDowned || 0);
+                    summary.partyConsumables += (a.telemetry.consumablesUsed || 0);
+                    summary.partyReactions += (a.telemetry.reactions || 0);
+                    summary.partyWeaknessDmg += (a.telemetry.weaknessDmg || 0);
+                    summary.partyNearMisses += (a.telemetry.nearMisses || 0);
+                    summary.partySlotsSpent += Object.values(a.telemetry.spellsByRank || {}).reduce((s, c) => s + (c || 0), 0);
+                }
             } else {
                 summary.enemyDmg += dmg;
                 summary.enemyKills += (a.kills || 0);
@@ -580,7 +1013,13 @@ window.ForensicsAnalytics = {
             makeRow("Peak Single Hit Taken (Party)", a.partyPeakHitTaken, b.partyPeakHitTaken, { higherIsBetter: false }),
             makeRow("Party Avg d20", a.partyAvgD20, b.partyAvgD20, { displayA: a.partyAvgD20 || "N/A", displayB: b.partyAvgD20 || "N/A", higherIsBetter: null }),
             makeRow("Enemy Avg d20", a.enemyAvgD20, b.enemyAvgD20, { displayA: a.enemyAvgD20 || "N/A", displayB: b.enemyAvgD20 || "N/A", higherIsBetter: null }),
-            makeRow("Tactical Modifier Flips", a.modFlips, b.modFlips, { higherIsBetter: true })
+            makeRow("Tactical Modifier Flips", a.modFlips, b.modFlips, { higherIsBetter: true }),
+            makeRow("Party Downs (0 HP)", a.partyDowns, b.partyDowns, { higherIsBetter: false }),
+            makeRow("Spell Slots Burned", a.partySlotsSpent, b.partySlotsSpent, { higherIsBetter: false }),
+            makeRow("Consumables Used", a.partyConsumables, b.partyConsumables, { higherIsBetter: false }),
+            makeRow("Party Reactions Used", a.partyReactions, b.partyReactions, { higherIsBetter: true }),
+            makeRow("Weakness Bonus DMG", a.partyWeaknessDmg, b.partyWeaknessDmg, { higherIsBetter: true }),
+            makeRow("Heartbreakers (Missed by 1)", a.partyNearMisses, b.partyNearMisses, { higherIsBetter: false })
         ];
 
         const allNames = new Set([...Object.keys(a.actors), ...Object.keys(b.actors)]);

@@ -385,3 +385,90 @@ details[open] .actor-summary-header::before {
     border-bottom: 1px solid rgba(255, 255, 255, 0.06);
     color: #ccc;
 }
+/* ADVANCED TELEMETRY COCKPIT & REACTION ARBITRATION */
+.arbitration-log-row {
+    border-left: 3px solid #dd66ff !important;
+    background: rgba(221, 102, 255, 0.08) !important;
+}
+.arbitration-badge {
+    color: #dd66ff;
+    margin-right: 5px;
+    cursor: help;
+}
+.telemetry-cockpit {
+    margin-top: 15px;
+    padding: 10px;
+    background: rgba(10, 12, 20, 0.85);
+    border: 1px solid #2b3a4a;
+    border-top: 2px solid #44ddff;
+    border-radius: 4px;
+}
+.telemetry-cockpit-title {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    color: #44ddff;
+    font-weight: bold;
+    font-size: 0.82em;
+    text-transform: uppercase;
+    letter-spacing: 1px;
+    border-bottom: 1px dashed #334455;
+    padding-bottom: 5px;
+    margin-bottom: 10px;
+}
+.telemetry-arb-alert {
+    color: #ff88ff;
+    background: rgba(221, 102, 255, 0.15);
+    border: 1px solid rgba(221, 102, 255, 0.5);
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 0.9em;
+}
+.telemetry-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(170px, 1fr));
+    gap: 8px;
+}
+.telemetry-chip {
+    background: rgba(0, 0, 0, 0.45);
+    border: 1px solid #2c2c38;
+    border-radius: 3px;
+    padding: 6px 8px;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    text-align: center;
+}
+.telemetry-chip .t-label {
+    font-size: 0.68em;
+    color: #888;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+}
+.telemetry-chip .t-val {
+    font-size: 1em;
+    font-weight: bold;
+}
+.telemetry-chip .t-sub {
+    font-size: 0.78em;
+    font-weight: normal;
+    color: #aaa;
+}
+.telemetry-maneuvers-row {
+    margin-top: 8px;
+    padding-top: 8px;
+    border-top: 1px dashed #333;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 6px;
+    font-size: 0.8em;
+}
+.maneuver-pill {
+    background: rgba(68, 170, 255, 0.12);
+    border: 1px solid rgba(68, 170, 255, 0.35);
+    color: #cde6ff;
+    padding: 2px 7px;
+    border-radius: 3px;
+    cursor: help;
+}
